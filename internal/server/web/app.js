@@ -106,6 +106,9 @@ const state = {
   flowReqId: 0,
   flowCtrl: null,
   activeEpisodeId: null,
+  episodeFilter: 'top',
+  episodeVisibleCount: 8,
+  episodeShowAll: false,
   selectedSpanId: null,
   selectedEdgeKey: null,
   pinnedCards: loadPinnedCards(),
@@ -578,13 +581,64 @@ function renderOverview() {
   const profile = state.profile;
   if (!profile) return;
   const episodes = profile.summary?.episodes || [];
+  const errorEpisodesCount = episodes.filter((ep) => (ep.error_count || 0) > 0).length;
+
+  if (dom.episodesControls) {
+    if (episodes.length <= 8 && errorEpisodesCount === 0) {
+      dom.episodesControls.classList.add('hidden');
+      dom.episodesControls.replaceChildren();
+    } else {
+      dom.episodesControls.classList.remove('hidden');
+      const modes = [
+        { id: 'top', label: 'Hottest' },
+        { id: 'errors', label: `Errors (${errorEpisodesCount})` },
+        { id: 'chrono', label: 'Chronological' },
+      ];
+      dom.episodesControls.replaceChildren(
+        ...modes.map((m) => {
+          const btn = el('button', state.episodeFilter === m.id ? 'ep-filter-btn active' : 'ep-filter-btn', m.label);
+          btn.type = 'button';
+          btn.addEventListener('click', () => {
+            state.episodeFilter = m.id;
+            state.episodeVisibleCount = 8;
+            state.episodeShowAll = false;
+            renderOverview();
+          });
+          return btn;
+        })
+      );
+    }
+  }
+
+  let filtered = episodes.slice();
+  if (state.episodeFilter === 'errors') {
+    filtered = filtered.filter((ep) => (ep.error_count || 0) > 0);
+  } else if (state.episodeFilter === 'top' && episodes.length > 8) {
+    filtered.sort((a, b) => {
+      const aErr = (a.error_count || 0) > 0 ? 1 : 0;
+      const bErr = (b.error_count || 0) > 0 ? 1 : 0;
+      if (aErr !== bErr) return bErr - aErr;
+      const diffTok = tokenTotal(b.tokens) - tokenTotal(a.tokens);
+      if (diffTok !== 0) return diffTok;
+      return (a.index || 0) - (b.index || 0);
+    });
+  }
+
+  const limit = state.episodeShowAll ? filtered.length : Math.min(filtered.length, state.episodeVisibleCount);
+  const visible = filtered.slice(0, limit);
+  if (state.activeEpisodeId && !visible.some((ep) => ep.id === state.activeEpisodeId)) {
+    const activeEp = episodes.find((ep) => ep.id === state.activeEpisodeId);
+    if (activeEp) visible.unshift(activeEp);
+  }
 
   if (dom.episodesGrid) {
     if (episodes.length === 0) {
       dom.episodesGrid.replaceChildren(el('div', 'empty-state', 'No active episodes found.'));
+    } else if (visible.length === 0) {
+      dom.episodesGrid.replaceChildren(el('div', 'empty-state', 'No episodes match this filter.'));
     } else {
       dom.episodesGrid.replaceChildren(
-        ...episodes.map((ep) => {
+        ...visible.map((ep) => {
           const isActive = ep.id === state.activeEpisodeId;
           const card = el('button', isActive ? 'episode-card active' : 'episode-card');
           card.type = 'button';
@@ -620,6 +674,50 @@ function renderOverview() {
           return card;
         })
       );
+    }
+  }
+
+  if (dom.episodesFooter) {
+    if (filtered.length <= 8) {
+      dom.episodesFooter.classList.add('hidden');
+      dom.episodesFooter.replaceChildren();
+    } else {
+      dom.episodesFooter.classList.remove('hidden');
+      const actions = el('div', 'episodes-footer-actions');
+      if (visible.length < filtered.length) {
+        const remaining = filtered.length - visible.length;
+        const step = Math.min(12, remaining);
+        const moreBtn = el('button', 'lod-btn', `Show ${step} more`);
+        moreBtn.type = 'button';
+        moreBtn.addEventListener('click', () => {
+          state.episodeVisibleCount += 12;
+          renderOverview();
+        });
+        const allBtn = el('button', 'lod-btn', `Show all (${filtered.length})`);
+        allBtn.type = 'button';
+        allBtn.addEventListener('click', () => {
+          state.episodeShowAll = true;
+          renderOverview();
+        });
+        actions.append(moreBtn, allBtn);
+        dom.episodesFooter.replaceChildren(
+          el('span', 'num', `Showing ${visible.length} of ${filtered.length} episodes`),
+          actions
+        );
+      } else {
+        const collapseBtn = el('button', 'lod-btn', 'Collapse to 8');
+        collapseBtn.type = 'button';
+        collapseBtn.addEventListener('click', () => {
+          state.episodeShowAll = false;
+          state.episodeVisibleCount = 8;
+          renderOverview();
+        });
+        actions.append(collapseBtn);
+        dom.episodesFooter.replaceChildren(
+          el('span', 'num', `Showing all ${filtered.length} episodes`),
+          actions
+        );
+      }
     }
   }
 
@@ -1683,6 +1781,8 @@ function cacheDom() {
   dom.clearEpisodeBtn = $('clear-episode-btn');
   dom.tabNav = $('tab-nav');
   dom.episodesGrid = $('episodes-grid');
+  dom.episodesControls = $('episodes-controls');
+  dom.episodesFooter = $('episodes-footer');
   dom.criticalPathBar = $('critical-path-bar');
   dom.breakdownsContainer = $('breakdowns-container');
   dom.graphModeState = $('graph-mode-state');

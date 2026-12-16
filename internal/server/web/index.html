@@ -98,10 +98,14 @@
 
       <div class="panel-block">
         <div class="panel-header">
-          <h2 class="panel-title">Active Episodes</h2>
-          <span class="panel-meta">Click an episode to scope the Flamegraph</span>
+          <div class="panel-title-group">
+            <h2 class="panel-title">Active Episodes</h2>
+            <span class="panel-meta">Click an episode to scope Flamegraph &amp; Context Flow</span>
+          </div>
+          <div id="episodes-controls" class="episodes-controls hidden" role="group" aria-label="Filter episodes"></div>
         </div>
         <div id="episodes-grid" class="episodes-grid"></div>
+        <div id="episodes-footer" class="episodes-footer hidden"></div>
       </div>
 
       <div class="panel-block">

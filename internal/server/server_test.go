@@ -2,13 +2,18 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/model"
@@ -404,6 +409,235 @@ func TestAPIUpload_SwapsActiveTrace(t *testing.T) {
 	rec = doReq(srv, http.MethodPost, "/api/upload", "", "", tok, []byte("not-valid-json"))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid upload status = %d, want 400", rec.Code)
+	}
+}
+
+func TestAPIFlow_Endpoint(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok})
+
+	rec := doReq(srv, http.MethodGet, "/api/flow?fold=true&limit=100", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flow status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var flow profiler.ContextFlow
+	mustDecode(t, rec.Body.Bytes(), &flow)
+	if flow.TotalSpans == 0 || len(flow.Nodes) == 0 {
+		t.Fatalf("expected non-empty context flow, got %+v", flow)
+	}
+
+	// Verify limit truncation and bad query parameter handling.
+	rec = doReq(srv, http.MethodGet, "/api/flow?fold=false&limit=2", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flow limit=2 status = %d", rec.Code)
+	}
+	var capped profiler.ContextFlow
+	mustDecode(t, rec.Body.Bytes(), &capped)
+	if len(capped.Nodes) != 2 || !capped.Truncated {
+		t.Fatalf("expected 2 nodes and truncated=true, got len=%d truncated=%v", len(capped.Nodes), capped.Truncated)
+	}
+
+	rec = doReq(srv, http.MethodGet, "/api/flow?fold=notabool", "", "", tok, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid fold status = %d, want 400", rec.Code)
+	}
+}
+
+func TestGzipMiddleware_CompressesWhenAccepted(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/profile", nil)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gzip /api/profile status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	if !strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("Vary = %q, want Accept-Encoding", rec.Header().Get("Vary"))
+	}
+
+	gzr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	defer gzr.Close()
+	raw, err := io.ReadAll(gzr)
+	if err != nil {
+		t.Fatalf("read gzip body failed: %v", err)
+	}
+	var prof profiler.ProfileReport
+	mustDecode(t, raw, &prof)
+	if len(prof.Strips) == 0 {
+		t.Fatalf("expected strips in decompressed profile")
+	}
+
+	// Without Accept-Encoding, response remains uncompressed.
+	plain := doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	if got := plain.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("unexpected Content-Encoding %q without Accept-Encoding", got)
+	}
+}
+
+func TestTraceCache_PopulatesAndInvalidatesOnUpload(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok})
+
+	for _, ep := range []string{"/api/profile", "/api/episodes", "/api/graph", "/api/errors"} {
+		rec := doReq(srv, http.MethodGet, ep, "", "", tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d", ep, rec.Code)
+		}
+	}
+
+	srv.mu.RLock()
+	rev1 := srv.traceRev
+	hasCache := srv.cachedProfile != nil && srv.cachedProfileRev == rev1 &&
+		srv.cachedEpisodesRev == rev1 && srv.cachedGraphRev == rev1 && srv.cachedErrorsRev == rev1
+	srv.mu.RUnlock()
+	if !hasCache {
+		t.Fatalf("expected all trace caches populated for rev=%d", rev1)
+	}
+
+	// Upload a new trace and confirm cache invalidation and updated responses.
+	uploadBody := []byte(
+		`{"span_id":"u-1","trace_id":"trace-cache-new","name":"new_root","kind":"agent","start_time":"2026-03-03T10:00:00Z","end_time":"2026-03-03T10:00:02Z","tokens":{"input":300,"output":100},"cost_usd":0.02,"status":"error","error_signature":"boom"}` + "\n",
+	)
+	rec := doReq(srv, http.MethodPost, "/api/upload", "", "", tok, uploadBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/upload status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	srv.mu.RLock()
+	rev2 := srv.traceRev
+	cleared := srv.cachedProfile == nil && srv.cachedProfileRev == 0 &&
+		srv.cachedEpisodesRev == 0 && srv.cachedGraphRev == 0 && srv.cachedErrorsRev == 0
+	srv.mu.RUnlock()
+	if rev2 <= rev1 || !cleared {
+		t.Fatalf("expected cache invalidation on upload: rev1=%d rev2=%d cleared=%v", rev1, rev2, cleared)
+	}
+
+	rec = doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/profile after upload status = %d", rec.Code)
+	}
+	var prof profiler.ProfileReport
+	mustDecode(t, rec.Body.Bytes(), &prof)
+	if prof.Summary.TraceID != "trace-cache-new" || prof.Summary.SpanCount != 1 {
+		t.Fatalf("stale profile served after upload: %+v", prof.Summary)
+	}
+
+	rec = doReq(srv, http.MethodGet, "/api/errors", "", "", tok, nil)
+	var errs []profiler.ErrorGroup
+	mustDecode(t, rec.Body.Bytes(), &errs)
+	if len(errs) != 1 || errs[0].Signature != "boom" {
+		t.Fatalf("stale errors served after upload: %+v", errs)
+	}
+}
+
+func TestAPIFlamegraph_LODDecimationAndHeaders(t *testing.T) {
+	base := time.Date(2026, 3, 1, 14, 0, 0, 0, time.UTC)
+	spans := make([]model.SpanHeader, 0, 40)
+	spans = append(spans, model.SpanHeader{
+		SpanID:    "root",
+		TraceID:   "trace-lod",
+		Name:      "root",
+		Kind:      model.SpanKindAgent,
+		StartTime: base,
+		EndTime:   base.Add(time.Minute),
+		Status:    model.SpanStatusOK,
+	})
+	spans = append(spans, model.SpanHeader{
+		SpanID:       "mid",
+		TraceID:      "trace-lod",
+		ParentSpanID: "root",
+		Name:         "mid",
+		Kind:         model.SpanKindWorkflow,
+		StartTime:    base.Add(time.Second),
+		EndTime:      base.Add(50 * time.Second),
+		Status:       model.SpanStatusOK,
+	})
+	for i := 0; i < 38; i++ {
+		status := model.SpanStatusOK
+		tokens := int64(10 + i)
+		if i == 5 {
+			status = model.SpanStatusError
+			tokens = 5
+		}
+		if i == 30 {
+			tokens = 99999
+		}
+		spans = append(spans, model.SpanHeader{
+			SpanID:       fmt.Sprintf("leaf-%02d", i),
+			TraceID:      "trace-lod",
+			ParentSpanID: "mid",
+			Name:         "leaf",
+			Kind:         model.SpanKindLLM,
+			StartTime:    base.Add(time.Duration(i+2) * time.Second),
+			EndTime:      base.Add(time.Duration(i+3) * time.Second),
+			Tokens:       model.TokenUsage{Input: tokens},
+			Status:       status,
+		})
+	}
+	tr, err := profiler.NewTrace("trace-lod", "test", spans)
+	if err != nil {
+		t.Fatalf("NewTrace failed: %v", err)
+	}
+
+	tok := testToken()
+	srv := newFixtureServer(t, Config{Trace: tr, AuthToken: tok})
+
+	// Capped request sets LOD headers and preserves root, depth-1, error, and top-token span.
+	rec := doReq(srv, http.MethodGet, "/api/flamegraph?max_nodes=6", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flamegraph?max_nodes=6 status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-Seismo-Total-Spans"); got != strconv.Itoa(len(spans)) {
+		t.Fatalf("X-Seismo-Total-Spans = %q, want %d", got, len(spans))
+	}
+	if got := rec.Header().Get("X-Seismo-Truncated"); got != "true" {
+		t.Fatalf("X-Seismo-Truncated = %q, want true", got)
+	}
+	var capped []profiler.FlameNode
+	mustDecode(t, rec.Body.Bytes(), &capped)
+	if len(capped) != 6 {
+		t.Fatalf("len(capped) = %d, want 6", len(capped))
+	}
+	kept := make(map[string]bool, len(capped))
+	for _, n := range capped {
+		kept[n.SpanID] = true
+	}
+	for _, mustKeep := range []string{"root", "mid", "leaf-05", "leaf-30"} {
+		if !kept[mustKeep] {
+			t.Fatalf("LOD decimation dropped priority span %q; kept=%v", mustKeep, kept)
+		}
+	}
+
+	// Uncapped (max_nodes=0) returns all spans with X-Seismo-Truncated=false.
+	rec = doReq(srv, http.MethodGet, "/api/flamegraph?max_nodes=0", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flamegraph?max_nodes=0 status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-Seismo-Truncated"); got != "false" {
+		t.Fatalf("X-Seismo-Truncated = %q, want false", got)
+	}
+	var all []profiler.FlameNode
+	mustDecode(t, rec.Body.Bytes(), &all)
+	if len(all) != len(spans) {
+		t.Fatalf("len(all) = %d, want %d", len(all), len(spans))
+	}
+
+	// Negative max_nodes returns 400.
+	rec = doReq(srv, http.MethodGet, "/api/flamegraph?max_nodes=-1", "", "", tok, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative max_nodes status = %d, want 400", rec.Code)
 	}
 }
 

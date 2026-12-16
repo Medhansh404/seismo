@@ -59,28 +59,28 @@
     </div>
   </section>
 
-  <nav id="tab-nav" class="tab-nav" aria-label="Profiler Views">
-    <button type="button" class="tab-btn active" data-tab="overview">
+  <nav id="tab-nav" class="tab-nav" role="tablist" aria-label="Profiler Views">
+    <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">
       <span>Overview &amp; Episodes</span>
       <kbd>1</kbd>
     </button>
-    <button type="button" class="tab-btn" data-tab="graph">
-      <span>State Graph</span>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="graph">
+      <span>Graphs</span>
       <kbd>2</kbd>
     </button>
-    <button type="button" class="tab-btn" data-tab="flamegraph">
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="flamegraph">
       <span>Flamegraph</span>
       <kbd>3</kbd>
     </button>
-    <button type="button" class="tab-btn" data-tab="hotspots">
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="hotspots">
       <span>Hotspots &amp; Errors</span>
       <kbd>4</kbd>
     </button>
-    <button type="button" class="tab-btn" data-tab="sql">
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sql">
       <span>SQL Explorer</span>
       <kbd>5</kbd>
     </button>
-    <button type="button" class="tab-btn" data-tab="cards">
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="cards">
       <span>Metric Cards</span>
       <kbd>6</kbd>
     </button>
@@ -116,21 +116,44 @@
     <section id="view-graph" class="view-panel" aria-label="State Graph">
       <div class="view-toolbar">
         <div class="toolbar-left">
+          <div class="seg-group" role="group" aria-label="Graph view mode">
+            <button id="graph-mode-state" class="seg-btn active" type="button">State Graph</button>
+            <button id="graph-mode-flow" class="seg-btn" type="button">Context Flow Tree</button>
+          </div>
+        </div>
+        <span id="graph-toolbar-hint" class="toolbar-hint">Self-loops highlight retry cycles · rose edges indicate errors</span>
+      </div>
+
+      <div id="graph-state-panel" class="graph-subpanel">
+        <div class="flow-controls">
           <h2 class="panel-title">State Transition Graph</h2>
           <span id="graph-stats" class="toolbar-meta"></span>
         </div>
-        <span class="toolbar-hint">Self-loops highlight retry cycles · rose edges indicate errors</span>
-      </div>
 
-      <div class="canvas-surface graph-canvas-wrap">
-        <canvas id="graph-canvas" class="graph-canvas"></canvas>
-      </div>
-
-      <div class="panel-block">
-        <div class="panel-header">
-          <h2 class="panel-title">Transition Edges</h2>
+        <div class="canvas-surface graph-canvas-wrap">
+          <canvas id="graph-canvas" class="graph-canvas"></canvas>
         </div>
-        <div id="graph-edges-table" class="table-container"></div>
+
+        <div class="panel-block">
+          <div class="panel-header">
+            <h2 class="panel-title">Transition Edges</h2>
+          </div>
+          <div id="graph-edges-table" class="table-container"></div>
+        </div>
+      </div>
+
+      <div id="graph-flow-panel" class="graph-subpanel hidden">
+        <div id="flow-controls" class="flow-controls">
+          <span id="flow-stats" class="toolbar-meta"></span>
+          <div class="flow-controls-actions">
+            <label class="checkbox-label"><input type="checkbox" id="flow-fold-chk" checked> Fold repeats</label>
+            <button id="flow-reset-btn" class="btn btn-subtle" type="button">Reset Zoom</button>
+          </div>
+        </div>
+
+        <div class="canvas-surface flow-canvas-wrap">
+          <canvas id="flow-canvas" class="flow-canvas"></canvas>
+        </div>
       </div>
     </section>
 
@@ -145,8 +168,10 @@
           <button type="button" id="flame-reset-btn" class="btn btn-subtle">Reset Zoom</button>
           <span id="flame-scope-label" class="toolbar-meta">All spans</span>
         </div>
-        <span class="toolbar-hint">Wheel to zoom · drag to pan · double-click to focus · <kbd>T</kbd> cycle currency</span>
+        <span class="toolbar-hint">Scroll to pan · ⌘/Ctrl+scroll to zoom · double-click to focus · <kbd>T</kbd> cycle currency</span>
       </div>
+
+      <div id="flame-lod-banner" class="lod-banner hidden"></div>
 
       <div class="canvas-surface flame-canvas-wrap">
         <canvas id="flame-canvas" class="flame-canvas"></canvas>

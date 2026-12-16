@@ -8,9 +8,9 @@ const KIND_COLORS = {
   agent: { dark: '#C084FC', light: '#9333EA' },
   workflow: { dark: '#A78BFA', light: '#7C3AED' },
   retrieval: { dark: '#2DD4BF', light: '#0D9488' },
-  guardrail: { dark: '#94A3B8', light: '#64748B' },
-  wait: { dark: '#64748B', light: '#94A3B8' },
-  unknown: { dark: '#64748B', light: '#64748B' },
+  guardrail: { dark: '#94A3B8', light: '#475569' },
+  wait: { dark: '#64748B', light: '#475569' },
+  unknown: { dark: '#64748B', light: '#475569' },
 };
 
 function readCSSVar(style, names, fallback) {
@@ -34,8 +34,8 @@ function getTheme() {
     text: readCSSVar(s, ['--text', '--text-primary'], isLight ? '#0F172A' : '#E6EDF3'),
     muted: readCSSVar(s, ['--muted', '--text-muted'], isLight ? '#64748B' : '#8B949E'),
     cyan: readCSSVar(s, ['--cyan', '--accent', '--accent-cyan'], isLight ? '#0284C7' : '#38BDF8'),
-    amber: readCSSVar(s, ['--amber', '--accent-amber'], isLight ? '#D97706' : '#F59E0B'),
-    rose: readCSSVar(s, ['--rose', '--accent-rose', '--danger'], '#FB7185'),
+    amber: readCSSVar(s, ['--amber', '--accent-amber'], isLight ? '#B45309' : '#F59E0B'),
+    rose: readCSSVar(s, ['--rose', '--accent-rose', '--danger'], isLight ? '#E11D48' : '#FB7185'),
     emerald: readCSSVar(s, ['--emerald', '--accent-emerald', '--success'], isLight ? '#059669' : '#34D399'),
     fontSans: readCSSVar(s, ['--font-sans'], 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'),
     fontMono: readCSSVar(s, ['--font-mono'], 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'),
@@ -184,10 +184,10 @@ function drawEmptyState(ctx, width, height, theme, message) {
   ctx.fillText(message, width / 2, height / 2);
 }
 
-function spanColor(kind, status, isLight) {
-  if (status === 'error') return '#FB7185';
+function spanColor(kind, status, theme) {
+  if (status === 'error') return theme.rose;
   const entry = KIND_COLORS[kind] || KIND_COLORS.unknown;
-  return isLight ? entry.light : entry.dark;
+  return theme.isLight ? entry.light : entry.dark;
 }
 
 function findEpisodeForBucket(bucket, episodes) {
@@ -435,17 +435,29 @@ export function renderMRIStrip(canvas, profile, opts = {}) {
 
   CLEANUP_MAP.set(canvas, destroy);
   draw();
-  return { destroy };
+  return { redraw: scheduleDraw, destroy };
+}
+
+function groupItemsByDepth(items, maxDepth) {
+  const buckets = Array.from({ length: maxDepth + 1 }, () => []);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const d = it.depth >= 0 ? it.depth : 0;
+    while (buckets.length <= d) buckets.push([]);
+    buckets[d].push(it);
+  }
+  return buckets;
 }
 
 function buildFlameLayout(nodes, mode) {
   if (!Array.isArray(nodes) || nodes.length === 0) {
-    return { items: [], maxDepth: 0, totalMetric: 0, foldedGaps: [] };
+    return { items: [], itemsByDepth: [], maxDepth: 0, totalMetric: 0, foldedGaps: [] };
   }
 
   let maxDepth = 0;
-  for (const n of nodes) {
-    if ((n.depth || 0) > maxDepth) maxDepth = n.depth || 0;
+  for (let i = 0; i < nodes.length; i++) {
+    const d = Math.max(0, Math.floor(Number(nodes[i].depth) || 0));
+    if (d > maxDepth) maxDepth = d;
   }
 
   if (mode === 'time') {
@@ -489,11 +501,13 @@ function buildFlameLayout(nodes, mode) {
         const n = nodes[i];
         const s = intervals[i].s;
         const d = Math.max(0, Number(n.duration_ms) || 0);
+        const depth = Math.max(0, Math.floor(Number(n.depth) || 0));
         const x0 = (s - minStart) / totalWall;
         const x1 = x0 + d / totalWall;
-        items[i] = { node: n, x0, x1, depth: n.depth || 0, metric: d };
+        items[i] = { node: n, x0, x1, depth, metric: d };
       }
-      return { items, maxDepth, totalMetric: maxEnd - minStart, foldedGaps: [] };
+      const itemsByDepth = groupItemsByDepth(items, maxDepth);
+      return { items, itemsByDepth, maxDepth, totalMetric: maxEnd - minStart, foldedGaps: [] };
     }
 
     const gapVisual = Math.max(activeSum * 0.028, 1);
@@ -533,24 +547,28 @@ function buildFlameLayout(nodes, mode) {
       const n = nodes[i];
       const s = intervals[i].s;
       const d = Math.max(0, Number(n.duration_ms) || 0);
+      const depth = Math.max(0, Math.floor(Number(n.depth) || 0));
       const fs = mapTime(s);
       const x0 = fs / totalFolded;
       const x1 = (fs + d) / totalFolded;
-      items[i] = { node: n, x0, x1, depth: n.depth || 0, metric: d };
+      items[i] = { node: n, x0, x1, depth, metric: d };
     }
-    return { items, maxDepth, totalMetric: activeSum, foldedGaps };
+    const itemsByDepth = groupItemsByDepth(items, maxDepth);
+    return { items, itemsByDepth, maxDepth, totalMetric: activeSum, foldedGaps };
   }
 
-  // Packed proportional layout for tokens or cost so zero-duration/token-heavy spans stand out clearly.
+  // Packed proportional layout for tokens or cost using iterative stacks for 100k-span safety.
   const byId = new Map();
   const childrenMap = new Map();
-  for (const n of nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
     byId.set(n.span_id, n);
     childrenMap.set(n.span_id, []);
   }
 
   const roots = [];
-  for (const n of nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
     const pid = n.parent_span_id;
     if (pid && byId.has(pid) && pid !== n.span_id) {
       childrenMap.get(pid).push(n);
@@ -569,32 +587,77 @@ function buildFlameLayout(nodes, mode) {
   const weightMap = new Map();
   const subtreeCount = new Map();
 
-  function computeWeight(n) {
-    if (weightMap.has(n.span_id)) return weightMap.get(n.span_id);
-    const kids = childrenMap.get(n.span_id) || [];
+  // Iterative post-order traversal avoids call-stack overflow on deep chains.
+  const visited = new Set();
+  const order = [];
+  const weightStack = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    const r = roots[i];
+    if (!visited.has(r.span_id)) {
+      visited.add(r.span_id);
+      weightStack.push(r);
+    }
+  }
+  while (weightStack.length > 0) {
+    const cur = weightStack.pop();
+    order.push(cur);
+    const kids = childrenMap.get(cur.span_id);
+    if (kids && kids.length > 0) {
+      for (let i = kids.length - 1; i >= 0; i--) {
+        const k = kids[i];
+        if (!visited.has(k.span_id)) {
+          visited.add(k.span_id);
+          weightStack.push(k);
+        }
+      }
+    }
+  }
+  for (let i = order.length - 1; i >= 0; i--) {
+    const n = order[i];
+    const kids = childrenMap.get(n.span_id);
     let kidsW = 0;
     let count = 1;
-    for (const k of kids) {
-      kidsW += computeWeight(k);
-      count += subtreeCount.get(k.span_id) || 1;
+    if (kids && kids.length > 0) {
+      for (let j = 0; j < kids.length; j++) {
+        const kidId = kids[j].span_id;
+        kidsW += weightMap.get(kidId) || 0;
+        count += subtreeCount.get(kidId) || 1;
+      }
     }
     const own = rawMetric(n);
-    const w = Math.max(own, kidsW);
-    weightMap.set(n.span_id, w);
+    weightMap.set(n.span_id, Math.max(own, kidsW));
     subtreeCount.set(n.span_id, count);
-    return w;
   }
 
   let totalWeight = 0;
-  for (const r of roots) totalWeight += computeWeight(r);
+  for (let i = 0; i < roots.length; i++) totalWeight += weightMap.get(roots[i].span_id) || 0;
   const useFallbackCount = totalWeight <= 0;
   if (useFallbackCount) {
     totalWeight = 0;
-    for (const r of roots) totalWeight += subtreeCount.get(r.span_id) || 1;
+    for (let i = 0; i < roots.length; i++) totalWeight += subtreeCount.get(roots[i].span_id) || 1;
   }
 
   const items = [];
-  function place(node, x0, spanW, depth) {
+  const placed = new Set();
+  const placeStack = [];
+  const rootFrames = [];
+  let rootCursor = 0;
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    const rw = useFallbackCount ? subtreeCount.get(r.span_id) || 1 : weightMap.get(r.span_id) || 0;
+    const w = totalWeight > 0 ? rw / totalWeight : 0;
+    if (w > 0) {
+      rootFrames.push({ node: r, x0: rootCursor, spanW: w, depth: Math.max(0, Math.floor(Number(r.depth) || 0)) });
+      rootCursor += w;
+    }
+  }
+  for (let i = rootFrames.length - 1; i >= 0; i--) placeStack.push(rootFrames[i]);
+
+  while (placeStack.length > 0) {
+    const { node, x0, spanW, depth } = placeStack.pop();
+    if (placed.has(node.span_id)) continue;
+    placed.add(node.span_id);
+
     const ownW = useFallbackCount ? subtreeCount.get(node.span_id) || 1 : weightMap.get(node.span_id) || 0;
     items.push({
       node,
@@ -604,41 +667,36 @@ function buildFlameLayout(nodes, mode) {
       metric: rawMetric(node),
     });
     if (depth > maxDepth) maxDepth = depth;
-    const kids = childrenMap.get(node.span_id) || [];
-    if (kids.length === 0 || spanW <= 0) return;
+
+    const kids = childrenMap.get(node.span_id);
+    if (!kids || kids.length === 0 || spanW <= 0) continue;
 
     let kidsSum = 0;
-    for (const k of kids) {
-      kidsSum += useFallbackCount ? subtreeCount.get(k.span_id) || 1 : weightMap.get(k.span_id) || 0;
+    for (let i = 0; i < kids.length; i++) {
+      const kidId = kids[i].span_id;
+      kidsSum += useFallbackCount ? subtreeCount.get(kidId) || 1 : weightMap.get(kidId) || 0;
     }
     const denom = Math.max(ownW, kidsSum, 1e-12);
     let cursor = x0;
-    for (const k of kids) {
+    const childFrames = [];
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i];
       const kw = useFallbackCount ? subtreeCount.get(k.span_id) || 1 : weightMap.get(k.span_id) || 0;
-      const wFrac = kw / denom;
-      const cw = spanW * wFrac;
+      const cw = spanW * (kw / denom);
       if (cw > 0) {
-        place(k, cursor, cw, depth + 1);
+        childFrames.push({ node: k, x0: cursor, spanW: cw, depth: depth + 1 });
         cursor += cw;
       }
     }
+    for (let i = childFrames.length - 1; i >= 0; i--) placeStack.push(childFrames[i]);
   }
 
-  let cursor = 0;
-  for (const r of roots) {
-    const rw = useFallbackCount ? subtreeCount.get(r.span_id) || 1 : weightMap.get(r.span_id) || 0;
-    const w = totalWeight > 0 ? rw / totalWeight : 0;
-    if (w > 0) {
-      place(r, cursor, w, r.depth || 0);
-      cursor += w;
-    }
-  }
-
-  return { items, maxDepth, totalMetric: useFallbackCount ? 0 : totalWeight };
+  const itemsByDepth = groupItemsByDepth(items, maxDepth);
+  return { items, itemsByDepth, maxDepth, totalMetric: useFallbackCount ? 0 : totalWeight, foldedGaps: [] };
 }
 
 export function renderFlamegraph(canvas, nodes, opts = {}) {
-  const noop = { setMode() {}, resetZoom() {}, destroy() {} };
+  const noop = { setMode() {}, setSelected() {}, redraw() {}, resetZoom() {}, destroy() {} };
   if (!canvas) return noop;
   cleanupCanvas(canvas);
 
@@ -711,7 +769,7 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
     ctx.textAlign = 'left';
     ctx.fillText(`${modeLabel} · ${layout.items.length} spans`, PAD_X, (PAD_TOP - 2) / 2);
     ctx.textAlign = 'right';
-    ctx.fillText(`Zoom ${zoomPct}% · Scroll to zoom, drag to pan, dbl-click bar`, width - PAD_X, (PAD_TOP - 2) / 2);
+    ctx.fillText(`Zoom ${zoomPct}% · Scroll to pan, ⌘/Ctrl+scroll to zoom, dbl-click bar`, width - PAD_X, (PAD_TOP - 2) / 2);
 
     // Clip span area below ruler
     ctx.save();
@@ -740,57 +798,65 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
 
-    const items = layout.items;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.x1 <= viewStart || it.x0 >= viewEnd) continue;
-
-      const py = PAD_TOP + it.depth * STEP_Y - scrollY;
+    const minDepth = Math.max(0, Math.floor((scrollY - ROW_H) / STEP_Y));
+    const maxVisDepth = Math.min(
+      layout.itemsByDepth.length - 1,
+      Math.ceil((height - PAD_TOP + scrollY) / STEP_Y)
+    );
+    for (let d = minDepth; d <= maxVisDepth; d++) {
+      const row = layout.itemsByDepth[d];
+      if (!row || row.length === 0) continue;
+      const py = PAD_TOP + d * STEP_Y - scrollY;
       if (py + ROW_H < PAD_TOP || py > height) continue;
 
-      const rawX0 = PAD_X + ((it.x0 - viewStart) / viewSpan) * innerW;
-      const rawX1 = PAD_X + ((it.x1 - viewStart) / viewSpan) * innerW;
-      const barWidth = rawX1 - rawX0;
-      if (barWidth < 0.5) continue;
+      for (let i = 0; i < row.length; i++) {
+        const it = row[i];
+        if (it.x1 <= viewStart || it.x0 >= viewEnd) continue;
 
-      const drawX = Math.max(PAD_X, rawX0);
-      const drawRight = Math.min(width - PAD_X, rawX1);
-      const drawW = drawRight - drawX;
-      if (drawW < 0.5) continue;
+        const rawX0 = PAD_X + ((it.x0 - viewStart) / viewSpan) * innerW;
+        const rawX1 = PAD_X + ((it.x1 - viewStart) / viewSpan) * innerW;
+        const barWidth = rawX1 - rawX0;
+        if (barWidth < 0.5) continue;
 
-      const n = it.node;
-      const isSelected = selectedSpanId && n.span_id === selectedSpanId;
-      const isHover = hoverItem === it;
-      const fill = spanColor(n.kind, n.status, theme.isLight);
+        const drawX = Math.max(PAD_X, rawX0);
+        const drawRight = Math.min(width - PAD_X, rawX1);
+        const drawW = drawRight - drawX;
+        if (drawW < 0.5) continue;
 
-      ctx.fillStyle = fill;
-      ctx.globalAlpha = isSelected ? 1.0 : isHover ? 0.96 : theme.isLight ? 0.84 : 0.78;
-      if (drawW >= 4) {
-        roundRectPath(ctx, drawX, py, drawW, ROW_H, 3);
-        ctx.fill();
-      } else {
-        ctx.fillRect(drawX, py, drawW, ROW_H);
-      }
-      ctx.globalAlpha = 1;
+        const n = it.node;
+        const isSelected = selectedSpanId && n.span_id === selectedSpanId;
+        const isHover = hoverItem === it;
+        const fill = spanColor(n.kind, n.status, theme);
 
-      if (isSelected || isHover) {
-        ctx.strokeStyle = isSelected ? theme.text : '#FFFFFF';
-        ctx.lineWidth = isSelected ? 1.8 : 1.1;
-        roundRectPath(ctx, drawX + 0.5, py + 0.5, Math.max(1, drawW - 1), ROW_H - 1, 3);
-        ctx.stroke();
-      }
+        ctx.fillStyle = fill;
+        ctx.globalAlpha = isSelected ? 1.0 : isHover ? 0.96 : theme.isLight ? 0.88 : 0.78;
+        if (drawW >= 4) {
+          roundRectPath(ctx, drawX, py, drawW, ROW_H, 3);
+          ctx.fill();
+        } else {
+          ctx.fillRect(drawX, py, drawW, ROW_H);
+        }
+        ctx.globalAlpha = 1;
 
-      if (drawW >= 28) {
-        const suffix =
-          mode === 'tokens'
-            ? ` · ${fmtTokens(n.total_tokens)}`
-            : mode === 'cost'
-              ? ` · ${fmtCost(n.cost_usd)}`
-              : ` · ${fmtMs(n.duration_ms)}`;
-        const label = truncateText(ctx, `${n.name || n.span_id}${drawW >= 96 ? suffix : ''}`, drawW - 8);
-        if (label) {
-          ctx.fillStyle = theme.isLight ? '#FFFFFF' : '#0B0E14';
-          ctx.fillText(label, drawX + 4, py + ROW_H / 2 + 0.5);
+        if (isSelected || isHover) {
+          ctx.strokeStyle = theme.text;
+          ctx.lineWidth = isSelected ? 1.8 : 1.2;
+          roundRectPath(ctx, drawX + 0.5, py + 0.5, Math.max(1, drawW - 1), ROW_H - 1, 3);
+          ctx.stroke();
+        }
+
+        if (drawW >= 28) {
+          const suffix =
+            mode === 'tokens'
+              ? ` · ${fmtTokens(n.total_tokens)}`
+              : mode === 'cost'
+                ? ` · ${fmtCost(n.cost_usd)}`
+                : ` · ${fmtMs(n.duration_ms)}`;
+          const label = truncateText(ctx, `${n.name || n.span_id}${drawW >= 96 ? suffix : ''}`, drawW - 8);
+          if (label) {
+            ctx.fillStyle = theme.isLight ? '#FFFFFF' : '#0B0E14';
+            ctx.fillText(label, drawX + 4, py + ROW_H / 2 + 0.5);
+          }
         }
       }
     }
@@ -809,6 +875,7 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
     if (my < PAD_TOP || mx < PAD_X || mx > rect.width - PAD_X) return null;
 
     const targetDepth = Math.floor((my - PAD_TOP + scrollY) / STEP_Y);
+    if (targetDepth < 0 || targetDepth >= layout.itemsByDepth.length) return null;
     const localY = (my - PAD_TOP + scrollY) % STEP_Y;
     if (localY > ROW_H) return null;
 
@@ -816,9 +883,10 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
     const viewSpan = Math.max(1e-7, viewEnd - viewStart);
     const normX = viewStart + ((mx - PAD_X) / innerW) * viewSpan;
 
-    for (let i = layout.items.length - 1; i >= 0; i--) {
-      const it = layout.items[i];
-      if (it.depth !== targetDepth) continue;
+    const row = layout.itemsByDepth[targetDepth];
+    if (!row || row.length === 0) return null;
+    for (let i = row.length - 1; i >= 0; i--) {
+      const it = row[i];
       if (normX >= it.x0 && normX <= it.x1) return it;
     }
     return null;
@@ -826,29 +894,71 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
 
   function onWheel(e) {
     if (layout.items.length === 0) return;
-    e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const innerW = Math.max(1, rect.width - PAD_X * 2);
-    const mx = Math.max(0, Math.min(innerW, e.clientX - rect.left - PAD_X));
-    const anchorFrac = mx / innerW;
-    const curSpan = viewEnd - viewStart;
-    const anchorNorm = viewStart + anchorFrac * curSpan;
 
-    const factor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
-    const nextSpan = Math.max(1e-5, Math.min(1, curSpan * factor));
-    let nextStart = anchorNorm - anchorFrac * nextSpan;
-    let nextEnd = nextStart + nextSpan;
-    if (nextStart < 0) {
-      nextEnd -= nextStart;
-      nextStart = 0;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const mx = Math.max(0, Math.min(innerW, e.clientX - rect.left - PAD_X));
+      const anchorFrac = mx / innerW;
+      const curSpan = viewEnd - viewStart;
+      const anchorNorm = viewStart + anchorFrac * curSpan;
+
+      const factor = Math.exp(e.deltaY * 0.0015);
+      const nextSpan = Math.max(1e-5, Math.min(1, curSpan * factor));
+      let nextStart = anchorNorm - anchorFrac * nextSpan;
+      let nextEnd = nextStart + nextSpan;
+      if (nextStart < 0) {
+        nextEnd -= nextStart;
+        nextStart = 0;
+      }
+      if (nextEnd > 1) {
+        nextStart = Math.max(0, nextStart - (nextEnd - 1));
+        nextEnd = 1;
+      }
+      viewStart = nextStart;
+      viewEnd = nextEnd;
+      scheduleDraw();
+      return;
     }
-    if (nextEnd > 1) {
-      nextStart = Math.max(0, nextStart - (nextEnd - 1));
-      nextEnd = 1;
+
+    // Plain wheel / two-finger trackpad swipe pans horizontally and scrolls vertically.
+    const maxY = maxScrollY(rect.height || 340);
+    const curSpan = viewEnd - viewStart;
+    let changed = false;
+
+    if (Math.abs(e.deltaX) > 0 && curSpan < 1) {
+      const shift = (e.deltaX / innerW) * curSpan;
+      let nextStart = viewStart + shift;
+      let nextEnd = viewEnd + shift;
+      if (nextStart < 0) {
+        nextEnd -= nextStart;
+        nextStart = 0;
+      }
+      if (nextEnd > 1) {
+        nextStart = Math.max(0, nextStart - (nextEnd - 1));
+        nextEnd = 1;
+      }
+      if (nextStart !== viewStart || nextEnd !== viewEnd) {
+        viewStart = nextStart;
+        viewEnd = nextEnd;
+        changed = true;
+      }
     }
-    viewStart = nextStart;
-    viewEnd = nextEnd;
-    scheduleDraw();
+
+    if (Math.abs(e.deltaY) > 0 && maxY > 0) {
+      const nextY = Math.max(0, Math.min(maxY, scrollY + e.deltaY));
+      if (nextY !== scrollY) {
+        scrollY = nextY;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      e.preventDefault();
+      hideTooltip(tooltipEl);
+      scheduleDraw();
+    }
   }
 
   function onMouseDown(e) {
@@ -923,6 +1033,7 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
       const hit = hitTest(e.clientX, e.clientY);
       if (hit) {
         selectedSpanId = hit.node.span_id;
+        hideTooltip(tooltipEl);
         scheduleDraw();
         if (onSelectSpan) onSelectSpan(hit.node.span_id);
       }
@@ -972,6 +1083,17 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
     scheduleDraw();
   }
 
+  function setSelected(spanId) {
+    const next = spanId || null;
+    if (selectedSpanId === next) return;
+    selectedSpanId = next;
+    scheduleDraw();
+  }
+
+  function redraw() {
+    scheduleDraw();
+  }
+
   function resetZoom() {
     viewStart = 0;
     viewEnd = 1;
@@ -993,7 +1115,7 @@ export function renderFlamegraph(canvas, nodes, opts = {}) {
 
   CLEANUP_MAP.set(canvas, destroy);
   draw();
-  return { setMode, resetZoom, destroy };
+  return { setMode, setSelected, redraw, resetZoom, destroy };
 }
 
 function quadPoint(p0, p1, p2, t) {
@@ -1345,7 +1467,10 @@ export function renderStateGraph(canvas, edges, opts = {}) {
   function onClick(e) {
     if (!onSelectEdge) return;
     const idx = hitTestEdge(e.clientX, e.clientY);
-    if (idx >= 0) onSelectEdge(safeEdges[idx]);
+    if (idx >= 0) {
+      hideTooltip(tooltipEl);
+      onSelectEdge(safeEdges[idx]);
+    }
   }
 
   canvas.addEventListener('mousemove', onMouseMove);
@@ -1366,7 +1491,7 @@ export function renderStateGraph(canvas, edges, opts = {}) {
 
   CLEANUP_MAP.set(canvas, destroy);
   draw();
-  return { destroy };
+  return { redraw: scheduleDraw, destroy };
 }
 
 export function renderMiniChart(canvas, items, opts = {}) {
@@ -1454,5 +1579,550 @@ export function renderMiniChart(canvas, items, opts = {}) {
 
   CLEANUP_MAP.set(canvas, destroy);
   draw();
-  return { destroy };
+  return { redraw: scheduleDraw, destroy };
+}
+
+export function renderContextFlow(canvas, flow, opts = {}) {
+  const noop = { setSelected() {}, redraw() {}, resetZoom() {}, destroy() {} };
+  if (!canvas) return noop;
+  cleanupCanvas(canvas);
+
+  const rawNodes = Array.isArray(flow?.nodes) ? flow.nodes : [];
+  const rawEdges = Array.isArray(flow?.edges) ? flow.edges : [];
+  let selectedSpanId = opts.selectedSpanId || null;
+  const onSelectSpan = typeof opts.onSelectSpan === 'function' ? opts.onSelectSpan : null;
+  const tooltipEl = opts.tooltipEl || null;
+
+  const HUD_H = 24;
+  const NODE_W = 196;
+  const NODE_H = 42;
+  const COL_STEP = 36;
+  const ROW_STEP = 56;
+  const PAD_X = 24;
+  const PAD_Y = 18;
+
+  const sortedNodes = rawNodes
+    .map((n, idx) => ({ n, idx }))
+    .sort((a, b) => {
+      const sa = Number.isFinite(Number(a.n.seq)) ? Number(a.n.seq) : a.idx;
+      const sb = Number.isFinite(Number(b.n.seq)) ? Number(b.n.seq) : b.idx;
+      return sa !== sb ? sa - sb : a.idx - b.idx;
+    })
+    .map((entry) => entry.n);
+
+  let maxDepth = 0;
+  const laidOutNodes = new Array(sortedNodes.length);
+  const nodeById = new Map();
+  for (let i = 0; i < sortedNodes.length; i++) {
+    const n = sortedNodes[i];
+    const depth = Math.max(0, Math.floor(Number(n.depth) || 0));
+    if (depth > maxDepth) maxDepth = depth;
+    const x = PAD_X + depth * COL_STEP;
+    const y = PAD_Y + i * ROW_STEP;
+    const entry = { node: n, rowIndex: i, depth, x, y };
+    laidOutNodes[i] = entry;
+    const key = n.id != null ? n.id : n.span_id;
+    if (key != null) nodeById.set(key, entry);
+    if (n.span_id && !nodeById.has(n.span_id)) nodeById.set(n.span_id, entry);
+  }
+
+  const spawnGroupsMap = new Map();
+  const adjacentNextEdges = [];
+  for (let i = 0; i < rawEdges.length; i++) {
+    const e = rawEdges[i];
+    const from = nodeById.get(e.from);
+    const to = nodeById.get(e.to);
+    if (!from || !to) continue;
+    if (e.kind === 'spawn') {
+      let grp = spawnGroupsMap.get(from);
+      if (!grp) {
+        grp = { parent: from, children: [] };
+        spawnGroupsMap.set(from, grp);
+      }
+      grp.children.push({ edge: e, child: to });
+    } else if (to.rowIndex === from.rowIndex + 1 && to.depth === from.depth) {
+      adjacentNextEdges.push({ edge: e, from, to });
+    }
+  }
+  const spawnGroups = [];
+  for (const grp of spawnGroupsMap.values()) {
+    grp.children.sort((a, b) => a.child.rowIndex - b.child.rowIndex);
+    let maxChildX = grp.parent.x + NODE_W;
+    let lastChildMidY = grp.parent.y + NODE_H;
+    for (let i = 0; i < grp.children.length; i++) {
+      const c = grp.children[i].child;
+      if (c.x > maxChildX) maxChildX = c.x;
+      const midY = c.y + NODE_H / 2;
+      if (midY > lastChildMidY) lastChildMidY = midY;
+    }
+    grp.maxChildX = maxChildX;
+    grp.lastChildMidY = lastChildMidY;
+    spawnGroups.push(grp);
+  }
+
+  const worldW = PAD_X * 2 + maxDepth * COL_STEP + NODE_W;
+  const worldH = PAD_Y * 2 + Math.max(0, laidOutNodes.length - 1) * ROW_STEP + NODE_H;
+
+  let scale = 1;
+  let panX = 0;
+  let panY = HUD_H;
+  let hasAutoFit = false;
+  let hoverNode = null;
+  let rafId = 0;
+
+  let isDragging = false;
+  let dragMoved = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragPanX = 0;
+  let dragPanY = 0;
+
+  function applyAutoFit(width, height) {
+    const viewW = Math.max(1, width);
+    const viewH = Math.max(1, height - HUD_H);
+    const fitW = (viewW - 24) / Math.max(worldW, 1);
+    const fitH = (viewH - 24) / Math.max(worldH, 1);
+    // Keep initial view left-aligned and readable on tall trees without shrinking into specks.
+    scale = Math.min(fitW, fitH) >= 0.72 ? Math.min(1.0, fitW, fitH) : Math.max(0.72, Math.min(1.0, fitW));
+    panX = 24 - PAD_X * scale;
+    panY = HUD_H + 12 - PAD_Y * scale;
+    hasAutoFit = true;
+  }
+
+  function draw() {
+    rafId = 0;
+    const theme = getTheme();
+    const { ctx, width, height } = setupCanvas(canvas, 440);
+
+    if (laidOutNodes.length === 0) {
+      drawEmptyState(ctx, width, height, theme, 'No context flow recorded');
+      return;
+    }
+
+    if (!hasAutoFit) applyAutoFit(width, height);
+
+    ctx.fillStyle = theme.surface;
+    ctx.fillRect(0, 0, width, height);
+
+    // Clip and transform world viewport below HUD header
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, HUD_H, width, Math.max(0, height - HUD_H));
+    ctx.clip();
+
+    const visMinX = (0 - panX) / scale;
+    const visMaxX = (width - panX) / scale;
+    const visMinY = (HUD_H - panY) / scale;
+    const visMaxY = (height - panY) / scale;
+
+    ctx.translate(panX, panY);
+    ctx.scale(scale, scale);
+
+    // Draw orthogonal trunk-and-branch spawn connectors per parent so edges never stack into a cable.
+    for (let i = 0; i < spawnGroups.length; i++) {
+      const grp = spawnGroups[i];
+      const p = grp.parent;
+      const trunkX = p.x + 14;
+      const trunkStartY = p.y + NODE_H;
+      if (grp.lastChildMidY < visMinY - 40 || trunkStartY > visMaxY + 40 || grp.maxChildX < visMinX - 40 || trunkX > visMaxX + 40) {
+        continue;
+      }
+
+      const parentActive =
+        hoverNode === p || (selectedSpanId && p.node.span_id === selectedSpanId);
+
+      // Single vertical trunk rail from parent's bottom-left anchor to its last child's Y midpoint
+      let trunkEndY = trunkStartY;
+      for (let j = 0; j < grp.children.length; j++) {
+        const c = grp.children[j].child;
+        if (c.x > trunkX) trunkEndY = Math.max(trunkEndY, c.y + NODE_H / 2);
+      }
+      if (trunkEndY > trunkStartY) {
+        const y0 = Math.max(trunkStartY, visMinY - 24);
+        const y1 = Math.min(trunkEndY - 6, visMaxY + 24);
+        if (y1 > y0) {
+          ctx.strokeStyle = parentActive ? theme.cyan : theme.border;
+          ctx.lineWidth = 1.5;
+          ctx.globalAlpha = parentActive ? 0.85 : 0.75;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(trunkX, y0);
+          ctx.lineTo(trunkX, y1);
+          ctx.stroke();
+        }
+      }
+
+      // Rounded horizontal branch stub + arrowhead into each visible child's left edge
+      for (let j = 0; j < grp.children.length; j++) {
+        const { edge: e, child: c } = grp.children[j];
+        const midY = c.y + NODE_H / 2;
+        if (midY < visMinY - 24 || midY > visMaxY + 24) continue;
+        if (c.x <= trunkX) continue;
+
+        const isError = Boolean(e.is_error);
+        const isGrowth = (Number(e.context_delta) || 0) > 2000;
+        const isRelated =
+          parentActive || hoverNode === c || (selectedSpanId && c.node.span_id === selectedSpanId);
+        const color = isError ? theme.rose : isGrowth ? theme.amber : theme.cyan;
+        const r = Math.min(7, Math.max(2, midY - trunkStartY), Math.max(2, c.x - trunkX - 6));
+        const tipX = c.x - 1;
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isRelated ? 1.8 : isError || isGrowth ? 1.6 : 1.3;
+        ctx.globalAlpha = isRelated ? 0.95 : isError || isGrowth ? 0.9 : 0.6;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(trunkX, midY - r);
+        ctx.quadraticCurveTo(trunkX, midY, trunkX + r, midY);
+        ctx.lineTo(tipX, midY);
+        ctx.stroke();
+
+        ctx.globalAlpha = isRelated || isError || isGrowth ? 0.95 : 0.75;
+        drawArrowhead(ctx, tipX, midY, 0, 5.5, color);
+      }
+    }
+
+    // Draw subtle dashed "next" connectors only between adjacent sibling rows
+    for (let i = 0; i < adjacentNextEdges.length; i++) {
+      const { edge: e, from, to } = adjacentNextEdges[i];
+      if (to.y < visMinY - 24 || from.y + NODE_H > visMaxY + 24 || from.x + NODE_W < visMinX || from.x > visMaxX) {
+        continue;
+      }
+      const isError = Boolean(e.is_error);
+      const isGrowth = (Number(e.context_delta) || 0) > 2000;
+      const isRelated =
+        (hoverNode && (hoverNode === from || hoverNode === to)) ||
+        (selectedSpanId && (from.node.span_id === selectedSpanId || to.node.span_id === selectedSpanId));
+      const color = isError ? theme.rose : isGrowth ? theme.amber : theme.muted;
+      const cx = from.x + NODE_W / 2;
+      const y0 = from.y + NODE_H;
+      const y1 = to.y - 1;
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isRelated ? 1.6 : 1.1;
+      ctx.globalAlpha = isRelated ? 0.9 : isError || isGrowth ? 0.85 : 0.42;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, y0);
+      ctx.lineTo(cx, y1);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.globalAlpha = isRelated || isError || isGrowth ? 0.9 : 0.55;
+      drawArrowhead(ctx, cx, y1, Math.PI / 2, 4.5, color);
+    }
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+
+    // Draw only node cards visible in current vertical viewport
+    const minRow = Math.max(0, Math.floor((visMinY - PAD_Y - NODE_H) / ROW_STEP));
+    const maxRow = Math.min(laidOutNodes.length - 1, Math.ceil((visMaxY - PAD_Y) / ROW_STEP));
+
+    for (let i = minRow; i <= maxRow; i++) {
+      const entry = laidOutNodes[i];
+      if (entry.x + NODE_W < visMinX || entry.x > visMaxX) continue;
+
+      const n = entry.node;
+      const x = entry.x;
+      const y = entry.y;
+      const hasErr = n.status === 'error' || (Number(n.error_count) || 0) > 0;
+      const isSelected = selectedSpanId && n.span_id === selectedSpanId;
+      const isHover = hoverNode === entry;
+      const kindColor = spanColor(n.kind, n.status, theme);
+
+      ctx.fillStyle = theme.elevated;
+      roundRectPath(ctx, x, y, NODE_W, NODE_H, 7);
+      ctx.fill();
+
+      if (hasErr) {
+        ctx.save();
+        ctx.clip();
+        ctx.fillStyle = theme.rose;
+        ctx.fillRect(x, y, 3, NODE_H);
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = hasErr ? theme.rose : isSelected ? theme.cyan : isHover ? theme.text : theme.border;
+      ctx.lineWidth = isSelected ? 2 : hasErr || isHover ? 1.5 : 1;
+      roundRectPath(ctx, x + 0.5, y + 0.5, NODE_W - 1, NODE_H - 1, 7);
+      ctx.stroke();
+
+      // Top line: #seq, kind dot, truncated name, optional ×N repeat badge
+      const topY = y + 14;
+      const seqTag = `#${n.seq ?? i + 1}`;
+      ctx.font = `10px ${theme.fontMono}`;
+      const seqW = ctx.measureText(seqTag).width;
+      ctx.fillStyle = theme.muted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(seqTag, x + 8, topY);
+
+      const dotX = x + 8 + seqW + 8;
+      ctx.fillStyle = kindColor;
+      ctx.beginPath();
+      ctx.arc(dotX, topY, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      const repeatCount = Number(n.repeat_count) || 1;
+      let rightLimit = x + NODE_W - 8;
+      if (repeatCount > 1) {
+        const badge = `×${repeatCount}`;
+        ctx.font = `600 9.5px ${theme.fontMono}`;
+        const bw = ctx.measureText(badge).width + 8;
+        const bh = 14;
+        const bx = rightLimit - bw;
+        const by = topY - bh / 2;
+        ctx.fillStyle = theme.amber;
+        roundRectPath(ctx, bx, by, bw, bh, 4);
+        ctx.fill();
+        ctx.fillStyle = theme.isLight ? '#FFFFFF' : '#0B0E14';
+        ctx.textAlign = 'center';
+        ctx.fillText(badge, bx + bw / 2, topY + 0.5);
+        rightLimit = bx - 5;
+      }
+
+      const nameX = dotX + 7;
+      ctx.font = `600 11px ${theme.fontSans}`;
+      ctx.fillStyle = theme.text;
+      ctx.textAlign = 'left';
+      const label = truncateText(ctx, n.name || n.span_id || 'span', rightLimit - nameX);
+      if (label) ctx.fillText(label, nameX, topY + 0.5);
+
+      // Bottom metrics sub-line: in/out tok, +Δ context delta, duration
+      const subY = y + 30;
+      const inTok = Number(n.input_tokens) || 0;
+      const outTok = Number(n.output_tokens) || 0;
+      const delta = Number(n.context_delta) || 0;
+      const durText = fmtMs(n.duration_ms);
+      const tokText = inTok === 0 && outTok === 0 ? '—' : `${fmtTokens(inTok)}/${fmtTokens(outTok)} tok`;
+
+      ctx.font = `9.5px ${theme.fontMono}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+
+      let curX = x + 8;
+      const maxSubX = x + NODE_W - 8;
+
+      const tokFit = truncateText(ctx, tokText, maxSubX - curX);
+      if (tokFit) {
+        ctx.fillStyle = theme.muted;
+        ctx.fillText(tokFit, curX, subY);
+        curX += ctx.measureText(tokFit).width;
+      }
+
+      if (delta > 0 && maxSubX - curX > 24) {
+        const deltaStr = ` · +Δ${fmtTokens(delta)}`;
+        const deltaFit = truncateText(ctx, deltaStr, maxSubX - curX);
+        if (deltaFit) {
+          ctx.fillStyle = delta > 2000 ? theme.amber : theme.muted;
+          ctx.fillText(deltaFit, curX, subY);
+          curX += ctx.measureText(deltaFit).width;
+        }
+      }
+
+      if (maxSubX - curX > 20) {
+        const durStr = ` · ${durText}`;
+        const durFit = truncateText(ctx, durStr, maxSubX - curX);
+        if (durFit) {
+          ctx.fillStyle = theme.muted;
+          ctx.fillText(durFit, curX, subY);
+        }
+      }
+    }
+
+    ctx.restore();
+
+    // Fixed HUD header bar
+    ctx.fillStyle = theme.elevated;
+    ctx.fillRect(0, 0, width, HUD_H - 2);
+    ctx.strokeStyle = theme.border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, HUD_H - 1.5);
+    ctx.lineTo(width, HUD_H - 1.5);
+    ctx.stroke();
+
+    ctx.fillStyle = theme.muted;
+    ctx.font = `10px ${theme.fontMono}`;
+    ctx.textBaseline = 'middle';
+    const foldedPart = (flow?.folded_spans || 0) > 0 ? ` · ${flow.folded_spans} folded` : '';
+    const truncPart = flow?.truncated ? ' · truncated' : '';
+    ctx.textAlign = 'left';
+    ctx.fillText(`CONTEXT FLOW · ${laidOutNodes.length} nodes${foldedPart}${truncPart}`, 8, (HUD_H - 2) / 2);
+    ctx.textAlign = 'right';
+    ctx.fillText(`Zoom ${Math.round(scale * 100)}% · Scroll/drag to pan, ⌘/Ctrl+scroll to zoom, click card`, width - 8, (HUD_H - 2) / 2);
+  }
+
+  function scheduleDraw() {
+    if (!rafId) rafId = requestAnimationFrame(draw);
+  }
+
+  function hitTestNode(clientX, clientY) {
+    if (laidOutNodes.length === 0) return null;
+    const rect = canvas.getBoundingClientRect();
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+    if (my < HUD_H) return null;
+
+    const wx = (mx - panX) / scale;
+    const wy = (my - panY) / scale;
+    const row = Math.floor((wy - PAD_Y) / ROW_STEP);
+    if (row < 0 || row >= laidOutNodes.length) return null;
+
+    const entry = laidOutNodes[row];
+    if (wx >= entry.x && wx <= entry.x + NODE_W && wy >= entry.y && wy <= entry.y + NODE_H) {
+      return entry;
+    }
+    return null;
+  }
+
+  function onWheel(e) {
+    if (laidOutNodes.length === 0) return;
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    if (e.ctrlKey || e.metaKey) {
+      const wx = (mx - panX) / scale;
+      const wy = (my - panY) / scale;
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      const nextScale = Math.max(0.15, Math.min(2.5, scale * factor));
+      panX = mx - wx * nextScale;
+      panY = my - wy * nextScale;
+      scale = nextScale;
+      scheduleDraw();
+      return;
+    }
+
+    // Plain wheel / two-finger trackpad swipe pans smoothly in X/Y.
+    panX -= e.deltaX;
+    panY -= e.deltaY;
+    hideTooltip(tooltipEl);
+    scheduleDraw();
+  }
+
+  function onMouseDown(e) {
+    if (e.button !== 0) return;
+    isDragging = true;
+    dragMoved = false;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragPanX = panX;
+    dragPanY = panY;
+    canvas.style.cursor = 'grabbing';
+  }
+
+  function onMouseMove(e) {
+    if (isDragging) {
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragMoved = true;
+      panX = dragPanX + dx;
+      panY = dragPanY + dy;
+      hideTooltip(tooltipEl);
+      scheduleDraw();
+      return;
+    }
+
+    if (e.target !== canvas) return;
+
+    const hit = hitTestNode(e.clientX, e.clientY);
+    if (hit !== hoverNode) {
+      hoverNode = hit;
+      scheduleDraw();
+    }
+    if (hit) {
+      const n = hit.node;
+      const delta = Number(n.context_delta) || 0;
+      const rows = [
+        ['Seq', `#${n.seq ?? hit.rowIndex + 1}`],
+        ['Kind', n.kind || 'unknown'],
+        ['Model', n.model || '—'],
+        ['Repeat', `×${n.repeat_count || 1}`],
+        ['Tokens', `${fmtTokens(n.input_tokens)} in / ${fmtTokens(n.output_tokens)} out`],
+        ['Context Δ', `${delta >= 0 ? '+' : ''}${fmtTokens(delta)}`],
+        ['Cache Hit', fmtPct(n.cache_hit_ratio)],
+        ['Duration', fmtMs(n.duration_ms)],
+        ['Cost', fmtCost(n.cost_usd)],
+      ];
+      if (n.status === 'error' || (Number(n.error_count) || 0) > 0) {
+        rows.push(['Errors', String(n.error_count || 1)]);
+      }
+      canvas.style.cursor = 'pointer';
+      showTooltip(tooltipEl, e.clientX, e.clientY, n.name || n.span_id || 'span', rows);
+    } else {
+      canvas.style.cursor = 'grab';
+      hideTooltip(tooltipEl);
+    }
+  }
+
+  function onMouseUp(e) {
+    if (!isDragging) return;
+    isDragging = false;
+    canvas.style.cursor = hoverNode ? 'pointer' : 'grab';
+    if (!dragMoved) {
+      const hit = hitTestNode(e.clientX, e.clientY);
+      if (hit && hit.node.span_id) {
+        selectedSpanId = hit.node.span_id;
+        hideTooltip(tooltipEl);
+        scheduleDraw();
+        if (onSelectSpan) onSelectSpan(hit.node.span_id);
+      }
+    }
+  }
+
+  function onDoubleClick() {
+    resetZoom();
+  }
+
+  function onMouseLeave() {
+    if (hoverNode !== null) {
+      hoverNode = null;
+      scheduleDraw();
+    }
+    hideTooltip(tooltipEl);
+  }
+
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('mousedown', onMouseDown);
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mouseup', onMouseUp);
+  canvas.addEventListener('dblclick', onDoubleClick);
+  canvas.addEventListener('mouseleave', onMouseLeave);
+
+  const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleDraw) : null;
+  if (ro) ro.observe(canvas.parentElement || canvas);
+
+  function setSelected(spanId) {
+    const next = spanId || null;
+    if (selectedSpanId === next) return;
+    selectedSpanId = next;
+    scheduleDraw();
+  }
+
+  function redraw() {
+    scheduleDraw();
+  }
+
+  function resetZoom() {
+    hasAutoFit = false;
+    scheduleDraw();
+  }
+
+  function destroy() {
+    if (rafId) cancelAnimationFrame(rafId);
+    canvas.removeEventListener('wheel', onWheel);
+    canvas.removeEventListener('mousedown', onMouseDown);
+    window.removeEventListener('mousemove', onMouseMove);
+    window.removeEventListener('mouseup', onMouseUp);
+    canvas.removeEventListener('dblclick', onDoubleClick);
+    canvas.removeEventListener('mouseleave', onMouseLeave);
+    if (ro) ro.disconnect();
+    hideTooltip(tooltipEl);
+  }
+
+  CLEANUP_MAP.set(canvas, destroy);
+  draw();
+  return { setSelected, redraw, resetZoom, destroy };
 }

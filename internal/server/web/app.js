@@ -2,6 +2,7 @@ import {
   renderMRIStrip,
   renderFlamegraph,
   renderStateGraph,
+  renderContextFlow,
   renderMiniChart,
 } from './canvas.js';
 
@@ -9,6 +10,9 @@ const TABS = ['overview', 'graph', 'flamegraph', 'hotspots', 'sql', 'cards'];
 const CURRENCIES = ['time', 'tokens', 'cost'];
 const THEME_KEY = 'seismo.theme';
 const CARDS_KEY = 'seismo.pinnedCards';
+const FLAME_DEFAULT_MAX_NODES = 4000;
+const FLOW_DEFAULT_LIMIT = 300;
+const GRAPH_EDGES_ROW_CAP = 100;
 
 const SQL_PRESETS = [
   {
@@ -76,14 +80,31 @@ const CARD_DEFS = [
 
 const state = {
   activeTab: 'overview',
+  graphMode: 'state',
   profile: null,
   hotspots: [],
   hotspotMetric: 'tokens',
   errors: [],
   flameNodes: [],
+  flameLoaded: false,
+  flameLoading: false,
+  flameLoadedKey: null,
+  flameReqId: 0,
+  flameMaxNodes: FLAME_DEFAULT_MAX_NODES,
+  flameTotalSpans: 0,
+  flameTruncated: false,
+  flameAutoScoped: false,
+  flameAutoScopeTotal: 0,
+  flameUserForcedAll: false,
   flameMode: 'time',
   flameModeUserSet: false,
   flameCtrl: null,
+  flowData: null,
+  flowFold: true,
+  flowLoadedKey: null,
+  flowLoading: false,
+  flowReqId: 0,
+  flowCtrl: null,
   activeEpisodeId: null,
   selectedSpanId: null,
   selectedEdgeKey: null,
@@ -211,7 +232,7 @@ function showBanner(message, isError = false) {
   }, isError ? 6000 : 3000);
 }
 
-async function apiFetch(url, options = {}) {
+async function apiFetchWithMeta(url, options = {}) {
   const res = await fetch(url, { credentials: 'same-origin', ...options });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
@@ -231,24 +252,52 @@ async function apiFetch(url, options = {}) {
     }
     throw new Error(detail);
   }
-  return res.json();
+  const data = await res.json();
+  return { data, headers: res.headers };
+}
+
+async function apiFetch(url, options = {}) {
+  const { data } = await apiFetchWithMeta(url, options);
+  return data;
+}
+
+function resetLazyViews() {
+  state.flameReqId += 1;
+  state.flowReqId += 1;
+  state.flameNodes = [];
+  state.flameLoaded = false;
+  state.flameLoading = false;
+  state.flameLoadedKey = null;
+  state.flameMaxNodes = FLAME_DEFAULT_MAX_NODES;
+  state.flameTotalSpans = 0;
+  state.flameTruncated = false;
+  state.flameAutoScoped = false;
+  state.flameAutoScopeTotal = 0;
+  state.flameUserForcedAll = false;
+  state.flowData = null;
+  state.flowLoadedKey = null;
+  state.flowLoading = false;
+  if (state.flameCtrl && typeof state.flameCtrl.destroy === 'function') {
+    state.flameCtrl.destroy();
+    state.flameCtrl = null;
+  }
+  if (state.flowCtrl && typeof state.flowCtrl.destroy === 'function') {
+    state.flowCtrl.destroy();
+    state.flowCtrl = null;
+  }
 }
 
 async function loadAll() {
   try {
-    const flamePath = state.activeEpisodeId
-      ? `/api/flamegraph?episode_id=${encodeURIComponent(state.activeEpisodeId)}`
-      : '/api/flamegraph';
-    const [profile, hotspots, errors, flameNodes] = await Promise.all([
+    const [profile, hotspots, errors] = await Promise.all([
       apiFetch('/api/profile'),
       apiFetch(`/api/hotspots?by=${encodeURIComponent(state.hotspotMetric)}&limit=15`),
       apiFetch('/api/errors'),
-      apiFetch(flamePath),
     ]);
     state.profile = profile;
     state.hotspots = Array.isArray(hotspots) ? hotspots : [];
     state.errors = Array.isArray(errors) ? errors : [];
-    state.flameNodes = Array.isArray(flameNodes) ? flameNodes : [];
+    resetLazyViews();
 
     const wall = Number(profile?.summary?.wall_duration || 0);
     const active = Number(profile?.summary?.active_duration || 0);
@@ -263,6 +312,12 @@ async function loadAll() {
     renderFlameView();
     renderHotspotsView();
     renderCardsView();
+
+    if (state.activeTab === 'flamegraph') {
+      await loadFlamegraph();
+    } else if (state.activeTab === 'graph' && state.graphMode === 'flow') {
+      await loadContextFlow();
+    }
   } catch (err) {
     showBanner(`Failed to load trace: ${err.message}`, true);
   }
@@ -320,6 +375,27 @@ function renderMRISection() {
     const gaps = s.idle_gaps || [];
     if (gaps.length === 0) {
       dom.mriGaps.replaceChildren(el('span', 'muted-hint', 'No folded idle gaps'));
+    } else if (gaps.length > 5) {
+      const topGaps = [...gaps]
+        .sort((a, b) => (b.duration || 0) - (a.duration || 0))
+        .slice(0, 3);
+      const totalIdleNs = gaps.reduce((acc, g) => acc + (g.duration || 0), 0);
+      const moreCount = gaps.length - topGaps.length;
+      const chips = topGaps.map((g) => {
+        const chip = el('span', 'chip gap-chip', `⏸ ${formatDurationNs(g.duration)}`);
+        chip.title = g.reason ? `${g.reason} (${g.start} -> ${g.end})` : `${g.start} -> ${g.end}`;
+        return chip;
+      });
+      const summaryChip = el(
+        'span',
+        'chip gap-chip',
+        `⏸ +${moreCount} more (${gaps.length} gaps · ${formatDurationNs(totalIdleNs)})`
+      );
+      summaryChip.title = gaps
+        .map((g, idx) => `#${idx + 1}: ${formatDurationNs(g.duration)} (${g.start} -> ${g.end})`)
+        .join('\n');
+      chips.push(summaryChip);
+      dom.mriGaps.replaceChildren(...chips);
     } else {
       dom.mriGaps.replaceChildren(
         ...gaps.map((g) => {
@@ -402,8 +478,23 @@ function updateEpisodeFilterPill() {
   dom.episodeFilterPill.classList.remove('hidden');
 }
 
-async function selectEpisode(episodeId) {
+async function selectEpisode(episodeId, { userCleared = false } = {}) {
   state.activeEpisodeId = episodeId || null;
+  state.flameReqId += 1;
+  state.flowReqId += 1;
+  state.flameMaxNodes = FLAME_DEFAULT_MAX_NODES;
+  state.flameLoaded = false;
+  state.flameLoadedKey = null;
+  state.flameTruncated = false;
+  state.flameAutoScoped = false;
+  if (userCleared) {
+    state.flameUserForcedAll = true;
+  } else if (episodeId) {
+    state.flameUserForcedAll = false;
+  }
+  state.flowData = null;
+  state.flowLoadedKey = null;
+
   updateEpisodeFilterPill();
   renderOverview();
   if (dom.mriCanvas && state.profile) {
@@ -413,15 +504,13 @@ async function selectEpisode(episodeId) {
       tooltipEl: dom.canvasTooltip,
     });
   }
-  try {
-    const url = state.activeEpisodeId
-      ? `/api/flamegraph?episode_id=${encodeURIComponent(state.activeEpisodeId)}`
-      : '/api/flamegraph';
-    const nodes = await apiFetch(url);
-    state.flameNodes = Array.isArray(nodes) ? nodes : [];
+  if (state.activeTab === 'flamegraph') {
+    await loadFlamegraph({ force: true });
+  } else {
     renderFlameView();
-  } catch (err) {
-    showBanner(`Failed to scope flamegraph: ${err.message}`, true);
+  }
+  if (state.activeTab === 'graph' && state.graphMode === 'flow') {
+    await loadContextFlow({ force: true });
   }
 }
 
@@ -442,6 +531,12 @@ function setActiveTab(tab) {
     if (panel) panel.classList.toggle('active', t === tab);
   });
 
+  if (tab === 'flamegraph') {
+    loadFlamegraph();
+  } else if (tab === 'graph' && state.graphMode === 'flow') {
+    loadContextFlow();
+  }
+
   requestAnimationFrame(() => renderActiveCanvases());
 }
 
@@ -453,14 +548,26 @@ function renderActiveCanvases() {
       tooltipEl: dom.canvasTooltip,
     });
   }
-  if (state.activeTab === 'graph' && dom.graphCanvas && state.profile) {
-    renderStateGraph(dom.graphCanvas, state.profile.state_graph || [], {
-      onSelectEdge: handleSelectEdge,
-      tooltipEl: dom.canvasTooltip,
-    });
+  if (state.activeTab === 'graph') {
+    if (state.graphMode === 'state' && dom.graphCanvas && state.profile) {
+      renderStateGraph(dom.graphCanvas, state.profile.state_graph || [], {
+        onSelectEdge: handleSelectEdge,
+        tooltipEl: dom.canvasTooltip,
+      });
+    } else if (state.graphMode === 'flow' && dom.flowCanvas && state.flowData) {
+      if (state.flowCtrl && typeof state.flowCtrl.redraw === 'function') {
+        state.flowCtrl.redraw();
+      } else {
+        mountContextFlow();
+      }
+    }
   }
-  if (state.activeTab === 'flamegraph' && dom.flameCanvas) {
-    mountFlamegraph();
+  if (state.activeTab === 'flamegraph' && dom.flameCanvas && state.flameLoaded) {
+    if (state.flameCtrl && typeof state.flameCtrl.redraw === 'function') {
+      state.flameCtrl.redraw();
+    } else {
+      mountFlamegraph();
+    }
   }
   if (state.activeTab === 'cards' && state.profile) {
     renderCardCharts();
@@ -609,7 +716,7 @@ function renderGraphView() {
     );
   }
 
-  if (state.activeTab === 'graph' && dom.graphCanvas) {
+  if (state.activeTab === 'graph' && state.graphMode === 'state' && dom.graphCanvas) {
     renderStateGraph(dom.graphCanvas, edges, {
       onSelectEdge: handleSelectEdge,
       tooltipEl: dom.canvasTooltip,
@@ -621,6 +728,7 @@ function renderGraphView() {
       dom.graphEdgesTable.replaceChildren(el('div', 'empty-state', 'No state-transition edges found.'));
       return;
     }
+    const visibleEdges = edges.slice(0, GRAPH_EDGES_ROW_CAP);
     const table = el('table', 'data-table');
     const thead = el('thead');
     const hr = el('tr');
@@ -628,7 +736,7 @@ function renderGraphView() {
     thead.append(hr);
 
     const tbody = el('tbody');
-    edges.forEach((e) => {
+    visibleEdges.forEach((e) => {
       const key = `${e.from}->${e.to}`;
       const isLoop = e.from === e.to;
       const tr = el('tr', state.selectedEdgeKey === key ? 'selected-row' : '');
@@ -650,8 +758,125 @@ function renderGraphView() {
       tbody.append(tr);
     });
     table.append(thead, tbody);
-    dom.graphEdgesTable.replaceChildren(table);
+    if (edges.length > GRAPH_EDGES_ROW_CAP) {
+      const note = el('div', 'muted-hint table-truncation-note', `Showing top ${GRAPH_EDGES_ROW_CAP} of ${edges.length} edges`);
+      dom.graphEdgesTable.replaceChildren(table, note);
+    } else {
+      dom.graphEdgesTable.replaceChildren(table);
+    }
   }
+}
+
+function setGraphMode(mode) {
+  if (mode !== 'state' && mode !== 'flow') return;
+  state.graphMode = mode;
+  if (dom.graphModeState) dom.graphModeState.classList.toggle('active', mode === 'state');
+  if (dom.graphModeFlow) dom.graphModeFlow.classList.toggle('active', mode === 'flow');
+  if (dom.graphStatePanel) dom.graphStatePanel.classList.toggle('hidden', mode !== 'state');
+  if (dom.graphFlowPanel) dom.graphFlowPanel.classList.toggle('hidden', mode !== 'flow');
+  if (dom.graphToolbarHint) {
+    dom.graphToolbarHint.textContent = mode === 'state'
+      ? 'Self-loops highlight retry cycles · rose edges indicate errors'
+      : 'Scroll to pan · ⌘/Ctrl+scroll to zoom · click any node to open Span Inspector';
+  }
+  if (mode === 'state') {
+    requestAnimationFrame(() => renderActiveCanvases());
+  } else {
+    loadContextFlow();
+  }
+}
+
+async function loadContextFlow({ force = false } = {}) {
+  const key = `${state.activeEpisodeId || ''}|${state.flowFold ? 'true' : 'false'}`;
+  if (!force && state.flowData && state.flowLoadedKey === key) {
+    renderFlowView(false);
+    return;
+  }
+
+  const reqId = ++state.flowReqId;
+  state.flowLoading = true;
+  if (dom.flowStats) {
+    dom.flowStats.replaceChildren(el('span', 'muted-hint', 'Loading context flow…'));
+  }
+
+  try {
+    const params = new URLSearchParams();
+    if (state.activeEpisodeId) params.set('episode_id', state.activeEpisodeId);
+    params.set('fold', state.flowFold ? 'true' : 'false');
+    params.set('limit', String(FLOW_DEFAULT_LIMIT));
+    const flow = await apiFetch(`/api/flow?${params.toString()}`);
+    if (reqId !== state.flowReqId) return;
+    state.flowData = flow || { nodes: [], edges: [], total_spans: 0, folded_spans: 0, truncated: false };
+    state.flowLoadedKey = key;
+    renderFlowView(true);
+  } catch (err) {
+    if (reqId !== state.flowReqId) return;
+    showBanner(`Failed to load context flow: ${err.message}`, true);
+    if (dom.flowStats) {
+      dom.flowStats.replaceChildren(el('span', 'text-error', `Failed to load flow: ${err.message}`));
+    }
+  } finally {
+    if (reqId === state.flowReqId) {
+      state.flowLoading = false;
+    }
+  }
+}
+
+function renderFlowView(remount = true) {
+  const flow = state.flowData;
+  if (dom.flowStats) {
+    if (!flow) {
+      dom.flowStats.replaceChildren(el('span', 'muted-hint', 'No flow data loaded'));
+    } else {
+      const nodeCount = Array.isArray(flow.nodes) ? flow.nodes.length : 0;
+      const edgeCount = Array.isArray(flow.edges) ? flow.edges.length : 0;
+      const foldedCount = Number(flow.folded_spans || 0);
+      const items = [
+        el('span', 'stat-pill', `${nodeCount} nodes`),
+        el('span', 'muted-hint', '·'),
+        el('span', 'stat-pill', `${edgeCount} edges`),
+        el('span', 'muted-hint', '·'),
+        el('span', 'stat-pill', `${foldedCount} folded`),
+      ];
+      if (flow.truncated) {
+        const totalSpans = Number(flow.total_spans || nodeCount);
+        items.push(
+          el('span', 'muted-hint', '·'),
+          el('span', 'stat-pill stat-warn', `Showing ${nodeCount} of ${totalSpans.toLocaleString()} spans`)
+        );
+        const hottest = findHottestEpisode();
+        if (!state.activeEpisodeId && hottest) {
+          const scopeBtn = el('button', 'lod-btn', 'Scope to hottest episode');
+          scopeBtn.type = 'button';
+          scopeBtn.addEventListener('click', () => selectEpisode(hottest.id));
+          items.push(scopeBtn);
+        }
+      }
+      dom.flowStats.replaceChildren(...items);
+    }
+  }
+  if (state.activeTab === 'graph' && state.graphMode === 'flow' && flow) {
+    requestAnimationFrame(() => {
+      if (!remount && state.flowCtrl && typeof state.flowCtrl.redraw === 'function') {
+        state.flowCtrl.redraw();
+      } else {
+        mountContextFlow();
+      }
+    });
+  }
+}
+
+function mountContextFlow() {
+  if (!dom.flowCanvas || !state.flowData) return;
+  if (state.flowCtrl && typeof state.flowCtrl.destroy === 'function') {
+    state.flowCtrl.destroy();
+    state.flowCtrl = null;
+  }
+  state.flowCtrl = renderContextFlow(dom.flowCanvas, state.flowData, {
+    selectedSpanId: state.selectedSpanId,
+    onSelectSpan: (spanId) => openInspector(spanId),
+    tooltipEl: dom.canvasTooltip,
+  });
 }
 
 function handleSelectEdge(edge) {
@@ -667,14 +892,193 @@ function handleSelectEdge(edge) {
   }
 }
 
-function renderFlameView() {
+function findHottestEpisode() {
+  const episodes = state.profile?.summary?.episodes || [];
+  if (episodes.length === 0) return null;
+  return episodes.reduce((best, ep) => {
+    const bestTok = tokenTotal(best.tokens);
+    const epTok = tokenTotal(ep.tokens);
+    if (epTok !== bestTok) return epTok > bestTok ? ep : best;
+    return (ep.span_count || 0) > (best.span_count || 0) ? ep : best;
+  }, episodes[0]);
+}
+
+async function loadFlamegraph({ maxNodes = state.flameMaxNodes, force = false, allowAutoScope = true } = {}) {
+  const key = `${state.activeEpisodeId || ''}|${maxNodes}`;
+  if (!force && state.flameLoaded && state.flameLoadedKey === key) {
+    renderFlameView(false);
+    return;
+  }
+
+  const reqId = ++state.flameReqId;
+  state.flameLoading = true;
   if (dom.flameScopeLabel) {
     const scope = state.activeEpisodeId ? `Episode ${state.activeEpisodeId}` : 'All Episodes';
-    dom.flameScopeLabel.textContent = `${scope} (${state.flameNodes.length} spans)`;
+    dom.flameScopeLabel.textContent = `${scope} (loading…)`;
   }
+
+  try {
+    const params = new URLSearchParams();
+    if (state.activeEpisodeId) params.set('episode_id', state.activeEpisodeId);
+    params.set('max_nodes', String(maxNodes));
+    const { data, headers } = await apiFetchWithMeta(`/api/flamegraph?${params.toString()}`);
+    if (reqId !== state.flameReqId) return;
+    const nodes = Array.isArray(data) ? data : [];
+    const totalHeader = headers.get('X-Seismo-Total-Spans');
+    const truncHeader = headers.get('X-Seismo-Truncated');
+    const totalSpans = totalHeader ? Number(totalHeader) || nodes.length : nodes.length;
+    const truncated = truncHeader === 'true';
+
+    const episodes = state.profile?.summary?.episodes || [];
+    if (!state.activeEpisodeId && truncated && episodes.length > 1 && allowAutoScope && !state.flameUserForcedAll && maxNodes > 0) {
+      const hottest = findHottestEpisode();
+      if (hottest) {
+        state.activeEpisodeId = hottest.id;
+        state.flameAutoScoped = true;
+        state.flameAutoScopeTotal = totalSpans;
+        state.flowData = null;
+        state.flowLoadedKey = null;
+        updateEpisodeFilterPill();
+        renderOverview();
+        if (dom.mriCanvas && state.profile) {
+          renderMRIStrip(dom.mriCanvas, state.profile, {
+            activeEpisodeId: state.activeEpisodeId,
+            onSelectBucket: handleMRIBucketSelect,
+            tooltipEl: dom.canvasTooltip,
+          });
+        }
+        const scopedParams = new URLSearchParams();
+        scopedParams.set('episode_id', hottest.id);
+        scopedParams.set('max_nodes', String(maxNodes));
+        const scoped = await apiFetchWithMeta(`/api/flamegraph?${scopedParams.toString()}`);
+        if (reqId !== state.flameReqId) return;
+        const scopedNodes = Array.isArray(scoped.data) ? scoped.data : [];
+        const scopedTotal = scoped.headers.get('X-Seismo-Total-Spans');
+        state.flameNodes = scopedNodes;
+        state.flameMaxNodes = maxNodes;
+        state.flameTotalSpans = scopedTotal ? Number(scopedTotal) || scopedNodes.length : scopedNodes.length;
+        state.flameTruncated = scoped.headers.get('X-Seismo-Truncated') === 'true';
+        state.flameLoaded = true;
+        state.flameLoadedKey = `${hottest.id}|${maxNodes}`;
+        renderFlameView(true);
+        return;
+      }
+    }
+
+    state.flameNodes = nodes;
+    state.flameMaxNodes = maxNodes;
+    state.flameTotalSpans = totalSpans;
+    state.flameTruncated = truncated;
+    state.flameLoaded = true;
+    state.flameLoadedKey = key;
+    renderFlameView(true);
+  } catch (err) {
+    if (reqId !== state.flameReqId) return;
+    showBanner(`Failed to load flamegraph: ${err.message}`, true);
+  } finally {
+    if (reqId === state.flameReqId) {
+      state.flameLoading = false;
+    }
+  }
+}
+
+function renderFlameLodBanner() {
+  if (!dom.flameLodBanner) return;
+  if (state.flameAutoScoped && state.activeEpisodeId) {
+    const text = el(
+      'span',
+      'lod-banner-text',
+      `Auto-scoped to hottest episode (${state.activeEpisodeId}) · ${state.flameAutoScopeTotal.toLocaleString()} total spans`
+    );
+    const actions = el('div', 'lod-banner-actions');
+
+    const allLodBtn = el('button', 'lod-btn', 'View all episodes (LOD)');
+    allLodBtn.type = 'button';
+    allLodBtn.addEventListener('click', () => {
+      state.flameUserForcedAll = true;
+      state.flameAutoScoped = false;
+      selectEpisode(null, { userCleared: true });
+    });
+    actions.append(allLodBtn);
+
+    const fullBtn = el('button', 'lod-btn', 'Load full');
+    fullBtn.type = 'button';
+    fullBtn.addEventListener('click', () => {
+      state.flameUserForcedAll = true;
+      state.flameAutoScoped = false;
+      state.activeEpisodeId = null;
+      state.flowData = null;
+      state.flowLoadedKey = null;
+      updateEpisodeFilterPill();
+      renderOverview();
+      if (dom.mriCanvas && state.profile) {
+        renderMRIStrip(dom.mriCanvas, state.profile, {
+          activeEpisodeId: state.activeEpisodeId,
+          onSelectBucket: handleMRIBucketSelect,
+          tooltipEl: dom.canvasTooltip,
+        });
+      }
+      loadFlamegraph({ maxNodes: 0, force: true, allowAutoScope: false });
+    });
+    actions.append(fullBtn);
+
+    dom.flameLodBanner.replaceChildren(text, actions);
+    dom.flameLodBanner.classList.remove('hidden');
+    return;
+  }
+
+  if (!state.flameTruncated) {
+    dom.flameLodBanner.classList.add('hidden');
+    dom.flameLodBanner.replaceChildren();
+    return;
+  }
+
+  const text = el(
+    'span',
+    'lod-banner-text',
+    `Showing top ${state.flameNodes.length.toLocaleString()} of ${state.flameTotalSpans.toLocaleString()} spans (LOD)`
+  );
+  const actions = el('div', 'lod-banner-actions');
+
+  const hottest = findHottestEpisode();
+  if (hottest && hottest.id !== state.activeEpisodeId) {
+    const scopeBtn = el('button', 'lod-btn', `Scope to hottest episode (${hottest.id})`);
+    scopeBtn.type = 'button';
+    scopeBtn.addEventListener('click', () => selectEpisode(hottest.id));
+    actions.append(scopeBtn);
+  }
+
+  const fullBtn = el('button', 'lod-btn', `Load full (${state.flameTotalSpans.toLocaleString()} spans)`);
+  fullBtn.type = 'button';
+  fullBtn.addEventListener('click', () => {
+    state.flameUserForcedAll = true;
+    loadFlamegraph({ maxNodes: 0, force: true, allowAutoScope: false });
+  });
+  actions.append(fullBtn);
+
+  dom.flameLodBanner.replaceChildren(text, actions);
+  dom.flameLodBanner.classList.remove('hidden');
+}
+
+function renderFlameView(remount = true) {
+  if (dom.flameScopeLabel) {
+    const scope = state.activeEpisodeId ? `Episode ${state.activeEpisodeId}` : 'All Episodes';
+    if (!state.flameLoaded) {
+      dom.flameScopeLabel.textContent = `${scope} (not loaded)`;
+    } else if (state.flameTruncated && state.flameTotalSpans > state.flameNodes.length) {
+      dom.flameScopeLabel.textContent = `${scope} (${state.flameNodes.length} of ${state.flameTotalSpans} spans)`;
+    } else {
+      dom.flameScopeLabel.textContent = `${scope} (${state.flameNodes.length} spans)`;
+    }
+  }
+  renderFlameLodBanner();
   updateCurrencyButtons();
-  if (state.activeTab === 'flamegraph') {
-    mountFlamegraph();
+  if (state.activeTab === 'flamegraph' && state.flameLoaded) {
+    if (!remount && state.flameCtrl && typeof state.flameCtrl.redraw === 'function') {
+      state.flameCtrl.redraw();
+    } else {
+      mountFlamegraph();
+    }
   }
 }
 
@@ -975,10 +1379,14 @@ async function openInspector(spanId) {
   if (dom.inspectorTitle) dom.inspectorTitle.textContent = `Span ${spanId}`;
   if (dom.inspectorBody) dom.inspectorBody.replaceChildren(el('div', 'muted-hint', 'Loading span details...'));
   if (dom.sliceOutput) dom.sliceOutput.textContent = '';
+  if (dom.sliceNoRedactChk) dom.sliceNoRedactChk.checked = false;
   if (dom.sliceLoadBtn) dom.sliceLoadBtn.disabled = false;
 
-  if (state.activeTab === 'flamegraph') {
-    mountFlamegraph();
+  if (state.flameCtrl && typeof state.flameCtrl.setSelected === 'function') {
+    state.flameCtrl.setSelected(spanId);
+  }
+  if (state.flowCtrl && typeof state.flowCtrl.setSelected === 'function') {
+    state.flowCtrl.setSelected(spanId);
   }
 
   try {
@@ -1108,6 +1516,12 @@ function renderSliceOutput(slice) {
 function closeInspector() {
   state.selectedSpanId = null;
   if (dom.inspectorDrawer) dom.inspectorDrawer.classList.add('hidden');
+  if (state.flameCtrl && typeof state.flameCtrl.setSelected === 'function') {
+    state.flameCtrl.setSelected(null);
+  }
+  if (state.flowCtrl && typeof state.flowCtrl.setSelected === 'function') {
+    state.flowCtrl.setSelected(null);
+  }
 }
 
 async function uploadTraceFile(file) {
@@ -1144,6 +1558,26 @@ function bindEvents() {
     });
   }
 
+  if (dom.graphModeState) {
+    dom.graphModeState.addEventListener('click', () => setGraphMode('state'));
+  }
+  if (dom.graphModeFlow) {
+    dom.graphModeFlow.addEventListener('click', () => setGraphMode('flow'));
+  }
+  if (dom.flowFoldChk) {
+    dom.flowFoldChk.addEventListener('change', () => {
+      state.flowFold = Boolean(dom.flowFoldChk.checked);
+      loadContextFlow({ force: true });
+    });
+  }
+  if (dom.flowResetBtn) {
+    dom.flowResetBtn.addEventListener('click', () => {
+      if (state.flowCtrl && typeof state.flowCtrl.resetZoom === 'function') {
+        state.flowCtrl.resetZoom();
+      }
+    });
+  }
+
   document.querySelectorAll('[data-currency]').forEach((btn) => {
     btn.addEventListener('click', () => setFlameMode(btn.dataset.currency));
   });
@@ -1161,7 +1595,7 @@ function bindEvents() {
   });
 
   if (dom.clearEpisodeBtn) {
-    dom.clearEpisodeBtn.addEventListener('click', () => selectEpisode(null));
+    dom.clearEpisodeBtn.addEventListener('click', () => selectEpisode(null, { userCleared: true }));
   }
 
   if (dom.sqlRunBtn) {
@@ -1229,19 +1663,10 @@ function bindEvents() {
       if (TABS[idx]) setActiveTab(TABS[idx]);
       return;
     }
-    if (e.key === 't' || e.key === 'T') {
+    if ((e.key === 't' || e.key === 'T') && state.activeTab === 'flamegraph') {
       const nextIdx = (CURRENCIES.indexOf(state.flameMode) + 1) % CURRENCIES.length;
       setFlameMode(CURRENCIES[nextIdx]);
     }
-  });
-
-  let resizeFrame = null;
-  window.addEventListener('resize', () => {
-    if (resizeFrame) cancelAnimationFrame(resizeFrame);
-    resizeFrame = requestAnimationFrame(() => {
-      resizeFrame = null;
-      renderActiveCanvases();
-    });
   });
 }
 
@@ -1260,9 +1685,20 @@ function cacheDom() {
   dom.episodesGrid = $('episodes-grid');
   dom.criticalPathBar = $('critical-path-bar');
   dom.breakdownsContainer = $('breakdowns-container');
+  dom.graphModeState = $('graph-mode-state');
+  dom.graphModeFlow = $('graph-mode-flow');
+  dom.graphToolbarHint = $('graph-toolbar-hint');
+  dom.graphStatePanel = $('graph-state-panel');
+  dom.graphFlowPanel = $('graph-flow-panel');
   dom.graphStats = $('graph-stats');
   dom.graphCanvas = $('graph-canvas');
   dom.graphEdgesTable = $('graph-edges-table');
+  dom.flowControls = $('flow-controls');
+  dom.flowStats = $('flow-stats');
+  dom.flowFoldChk = $('flow-fold-chk');
+  dom.flowResetBtn = $('flow-reset-btn');
+  dom.flowCanvas = $('flow-canvas');
+  dom.flameLodBanner = $('flame-lod-banner');
   dom.flameResetBtn = $('flame-reset-btn');
   dom.flameScopeLabel = $('flame-scope-label');
   dom.flameCanvas = $('flame-canvas');

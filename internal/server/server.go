@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,8 @@ const (
 	defaultAddr          = "127.0.0.1:8787"
 	sessionCookieName    = "seismo_session"
 	defaultHotspotLimit  = 15
+	defaultFlowLimit     = 300
+	defaultFlameMaxNodes = 4000
 	defaultSliceMaxBytes = 4096
 	defaultSliceMaxLines = 80
 	maxUploadBytes       = 25 << 20
@@ -60,6 +64,16 @@ type Server struct {
 	traceFile string
 	connector ingest.Connector
 	traceID   string
+	traceRev  uint64
+
+	cachedProfile     *profiler.ProfileReport
+	cachedProfileRev  uint64
+	cachedEpisodes    []model.Episode
+	cachedEpisodesRev uint64
+	cachedGraph       []model.StateEdge
+	cachedGraphRev    uint64
+	cachedErrors      []profiler.ErrorGroup
+	cachedErrorsRev   uint64
 
 	handler http.Handler
 }
@@ -130,6 +144,7 @@ func New(cfg Config) (*Server, error) {
 		traceFile:     traceFile,
 		connector:     cfg.Connector,
 		traceID:       traceID,
+		traceRev:      1,
 	}
 	s.handler = s.buildHandler(http.FileServer(http.FS(sub)))
 	return s, nil
@@ -192,6 +207,7 @@ func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
 	mux.HandleFunc("/api/errors", s.handleErrors)
 	mux.HandleFunc("/api/episodes", s.handleEpisodes)
 	mux.HandleFunc("/api/graph", s.handleGraph)
+	mux.HandleFunc("/api/flow", s.handleFlow)
 	mux.HandleFunc("/api/flamegraph", s.handleFlamegraph)
 	mux.HandleFunc("/api/span", s.handleSpan)
 	mux.HandleFunc("/api/slice", s.handleSlice)
@@ -200,7 +216,7 @@ func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.Handle("/", staticHandler)
 
-	return s.securityMiddleware(mux)
+	return s.securityMiddleware(s.gzipMiddleware(mux))
 }
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
@@ -330,7 +346,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	report := profiler.Profile(s.activeTrace(), s.profilerConfig())
+	report := s.cachedProfileReport()
 	writeJSON(w, http.StatusOK, report)
 }
 
@@ -362,7 +378,7 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	errs := profiler.Errors(s.activeTrace())
+	errs := s.cachedErrorGroups()
 	if errs == nil {
 		errs = []profiler.ErrorGroup{}
 	}
@@ -373,10 +389,7 @@ func (s *Server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	tr := s.activeTrace()
-	pcfg := s.profilerConfig()
-	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
-	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+	eps := s.cachedEpisodeList()
 	if eps == nil {
 		eps = []model.Episode{}
 	}
@@ -387,26 +400,56 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	edges := profiler.BuildStateGraph(s.activeTrace().Spans)
+	edges := s.cachedStateGraph()
 	if edges == nil {
 		edges = []model.StateEdge{}
 	}
 	writeJSON(w, http.StatusOK, edges)
 }
 
+func (s *Server) handleFlow(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	episodeID := strings.TrimSpace(r.URL.Query().Get("episode_id"))
+	fold, err := parseBoolQuery(r, "fold", true)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit, err := parseIntQuery(r, "limit", defaultFlowLimit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	flow := profiler.BuildContextFlow(s.activeTrace(), episodeID, s.cachedEpisodeList(), fold, limit)
+	writeJSON(w, http.StatusOK, flow)
+}
+
 func (s *Server) handleFlamegraph(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
+	maxNodes, err := parseIntQuery(r, "max_nodes", defaultFlameMaxNodes)
+	if err != nil || maxNodes < 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid max_nodes parameter")
+		return
+	}
 	tr := s.activeTrace()
-	pcfg := s.profilerConfig()
-	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
-	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+	eps := s.cachedEpisodeList()
 	episodeID := strings.TrimSpace(r.URL.Query().Get("episode_id"))
 	nodes := profiler.BuildFlamegraph(tr, episodeID, eps)
+	totalSpans := len(nodes)
+	truncated := false
+	if maxNodes > 0 && len(nodes) > maxNodes {
+		nodes = decimateFlameNodes(nodes, maxNodes)
+		truncated = true
+	}
 	if nodes == nil {
 		nodes = []profiler.FlameNode{}
 	}
+	w.Header().Set("X-Seismo-Total-Spans", strconv.Itoa(totalSpans))
+	w.Header().Set("X-Seismo-Truncated", strconv.FormatBool(truncated))
 	writeJSON(w, http.StatusOK, nodes)
 }
 
@@ -419,11 +462,7 @@ func (s *Server) handleSpan(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id query parameter is required")
 		return
 	}
-	tr := s.activeTrace()
-	pcfg := s.profilerConfig()
-	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
-	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
-	detail, err := profiler.InspectSpan(tr, id, eps)
+	detail, err := profiler.InspectSpan(s.activeTrace(), id, s.cachedEpisodeList())
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
@@ -557,6 +596,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	s.trace = tr
 	s.traceFile = ""
 	s.traceID = tr.TraceID
+	s.traceRev++
+	s.cachedProfile = nil
+	s.cachedProfileRev = 0
+	s.cachedEpisodes = nil
+	s.cachedEpisodesRev = 0
+	s.cachedGraph = nil
+	s.cachedGraphRev = 0
+	s.cachedErrors = nil
+	s.cachedErrorsRev = 0
 	s.mu.Unlock()
 
 	summary := profiler.Triage(tr, s.profilerConfig())
@@ -575,6 +623,291 @@ func (s *Server) activeTrace() *profiler.Trace {
 		return &profiler.Trace{}
 	}
 	return tr
+}
+
+func (s *Server) activeTraceWithRev() (*profiler.Trace, uint64) {
+	s.mu.RLock()
+	tr := s.trace
+	rev := s.traceRev
+	s.mu.RUnlock()
+	if tr == nil {
+		return &profiler.Trace{}, rev
+	}
+	return tr, rev
+}
+
+func (s *Server) cachedProfileReport() profiler.ProfileReport {
+	s.mu.RLock()
+	if s.cachedProfile != nil && s.cachedProfileRev == s.traceRev {
+		rep := *s.cachedProfile
+		s.mu.RUnlock()
+		return rep
+	}
+	s.mu.RUnlock()
+
+	tr, rev := s.activeTraceWithRev()
+	rep := profiler.Profile(tr, s.profilerConfig())
+
+	s.mu.Lock()
+	if s.traceRev == rev {
+		cp := rep
+		s.cachedProfile = &cp
+		s.cachedProfileRev = rev
+	}
+	s.mu.Unlock()
+	return rep
+}
+
+func (s *Server) cachedEpisodeList() []model.Episode {
+	s.mu.RLock()
+	if s.cachedEpisodesRev == s.traceRev {
+		eps := s.cachedEpisodes
+		s.mu.RUnlock()
+		return eps
+	}
+	s.mu.RUnlock()
+
+	tr, rev := s.activeTraceWithRev()
+	pcfg := s.profilerConfig()
+	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
+	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+
+	s.mu.Lock()
+	if s.traceRev == rev {
+		s.cachedEpisodes = eps
+		s.cachedEpisodesRev = rev
+	}
+	s.mu.Unlock()
+	return eps
+}
+
+func (s *Server) cachedStateGraph() []model.StateEdge {
+	s.mu.RLock()
+	if s.cachedGraphRev == s.traceRev {
+		edges := s.cachedGraph
+		s.mu.RUnlock()
+		return edges
+	}
+	s.mu.RUnlock()
+
+	tr, rev := s.activeTraceWithRev()
+	edges := profiler.BuildStateGraph(tr.Spans)
+
+	s.mu.Lock()
+	if s.traceRev == rev {
+		s.cachedGraph = edges
+		s.cachedGraphRev = rev
+	}
+	s.mu.Unlock()
+	return edges
+}
+
+func (s *Server) cachedErrorGroups() []profiler.ErrorGroup {
+	s.mu.RLock()
+	if s.cachedErrorsRev == s.traceRev {
+		errs := s.cachedErrors
+		s.mu.RUnlock()
+		return errs
+	}
+	s.mu.RUnlock()
+
+	tr, rev := s.activeTraceWithRev()
+	errs := profiler.Errors(tr)
+
+	s.mu.Lock()
+	if s.traceRev == rev {
+		s.cachedErrors = errs
+		s.cachedErrorsRev = rev
+	}
+	s.mu.Unlock()
+	return errs
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	skip        bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || code < 200 {
+		g.skip = true
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	h := g.ResponseWriter.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	g.ResponseWriter.WriteHeader(code)
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.gz = gz
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.skip {
+		return g.ResponseWriter.Write(p)
+	}
+	return g.gz.Write(p)
+}
+
+func (g *gzipResponseWriter) close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func (s *Server) gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		grw := &gzipResponseWriter{ResponseWriter: w}
+		defer grw.close()
+		next.ServeHTTP(grw, r)
+	})
+}
+
+func acceptsGzip(header string) bool {
+	return strings.Contains(strings.ToLower(header), "gzip")
+}
+
+// decimateFlameNodes deterministically reduces flamegraph nodes while preserving roots, errors, and top spans.
+func decimateFlameNodes(nodes []profiler.FlameNode, maxNodes int) []profiler.FlameNode {
+	if maxNodes <= 0 || len(nodes) <= maxNodes {
+		return nodes
+	}
+
+	byID := make(map[string]int, len(nodes))
+	for i := range nodes {
+		byID[nodes[i].SpanID] = i
+	}
+
+	selected := make([]bool, len(nodes))
+	count := 0
+
+	selectIdx := func(idx int) bool {
+		if selected[idx] {
+			return true
+		}
+		if count >= maxNodes {
+			return false
+		}
+		selected[idx] = true
+		count++
+		return true
+	}
+
+	selectWithAncestors := func(idx int) {
+		if selected[idx] || count >= maxNodes {
+			return
+		}
+		chain := make([]int, 0, 8)
+		seen := make(map[int]bool, 8)
+		cur := idx
+		for !selected[cur] && !seen[cur] {
+			seen[cur] = true
+			chain = append(chain, cur)
+			pID := nodes[cur].ParentSpanID
+			if pID == "" {
+				break
+			}
+			pIdx, ok := byID[pID]
+			if !ok {
+				break
+			}
+			cur = pIdx
+		}
+		if count+len(chain) <= maxNodes {
+			for i := len(chain) - 1; i >= 0; i-- {
+				selectIdx(chain[i])
+			}
+			return
+		}
+		selectIdx(idx)
+	}
+
+	var depth0, depth1, errIdxs, rest []int
+	for i := range nodes {
+		switch {
+		case nodes[i].Depth == 0:
+			depth0 = append(depth0, i)
+		case nodes[i].Depth == 1:
+			depth1 = append(depth1, i)
+		case nodes[i].Status == model.SpanStatusError:
+			errIdxs = append(errIdxs, i)
+		default:
+			rest = append(rest, i)
+		}
+	}
+
+	sortByImpact := func(idxs []int) {
+		sort.Slice(idxs, func(i, j int) bool {
+			a, b := nodes[idxs[i]], nodes[idxs[j]]
+			if a.TotalTokens != b.TotalTokens {
+				return a.TotalTokens > b.TotalTokens
+			}
+			if a.DurationMs != b.DurationMs {
+				return a.DurationMs > b.DurationMs
+			}
+			return a.SpanID < b.SpanID
+		})
+	}
+
+	sortByImpact(depth0)
+	sortByImpact(depth1)
+	sortByImpact(rest)
+
+	for _, idx := range depth0 {
+		if !selectIdx(idx) {
+			break
+		}
+	}
+	for _, idx := range depth1 {
+		if !selectIdx(idx) {
+			break
+		}
+	}
+	for _, idx := range errIdxs {
+		if count >= maxNodes {
+			break
+		}
+		selectWithAncestors(idx)
+	}
+	for _, idx := range rest {
+		if count >= maxNodes {
+			break
+		}
+		selectWithAncestors(idx)
+	}
+
+	out := make([]profiler.FlameNode, 0, count)
+	for i := range nodes {
+		if selected[i] {
+			out = append(out, nodes[i])
+		}
+	}
+	return out
 }
 
 func (s *Server) profilerConfig() profiler.Config {

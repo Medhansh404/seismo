@@ -3,10 +3,14 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
 	"github.com/Medhansh404/seismo/internal/version"
@@ -65,7 +69,7 @@ func TestRunHelpVariants(t *testing.T) {
 }
 
 func TestRunPlannedSubcommands(t *testing.T) {
-	commands := []string{"ingest", "mcp", "ui"}
+	commands := []string{"mcp", "ui"}
 
 	for _, cmd := range commands {
 		t.Run(cmd+"_plain", func(t *testing.T) {
@@ -441,6 +445,12 @@ func TestPhase1MissingRequiredFlagsReturnExit2(t *testing.T) {
 		{"span"},
 		{"span", "--file", filepath.Clean(multidayFixture)},
 		{"span", "--id", "span-001"},
+		{"ingest"},
+		{"ingest", "pull"},
+		{"ingest", "pull", "--backend", "tempo"},
+		{"slice"},
+		{"slice", "--id", "span-001"},
+		{"slice", "--backend", "tempo", "--id", "span-001"},
 	}
 
 	for _, args := range cases {
@@ -453,4 +463,261 @@ func TestPhase1MissingRequiredFlagsReturnExit2(t *testing.T) {
 			t.Errorf("args=%v expected error message on stderr", args)
 		}
 	}
+}
+
+func TestPhase2IngestPullLangfuseAndTempo(t *testing.T) {
+	t.Run("langfuse_triage_and_out", func(t *testing.T) {
+		t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-"+strings.Repeat("a", 16))
+		t.Setenv("LANGFUSE_SECRET_KEY", "sk-lf-"+strings.Repeat("b", 16))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/public/observations" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"data": [
+						{
+							"id": "obs-1",
+							"traceId": "tr-lf-1",
+							"type": "GENERATION",
+							"name": "plan_step",
+							"model": "gpt-4o",
+							"startTime": "2026-01-01T00:00:00Z",
+							"endTime": "2026-01-01T00:00:02Z",
+							"usageDetails": {"input": 1200, "output": 300},
+							"calculatedTotalCost": 0.015
+						}
+					],
+					"meta": {"page": 1, "totalPages": 1}
+				}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		outPath := filepath.Join(t.TempDir(), "langfuse.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"ingest", "pull",
+			"--backend", "langfuse",
+			"--trace", "tr-lf-1",
+			"--url", srv.URL,
+			"--out", outPath,
+			"--triage",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "tr-lf-1") {
+			t.Fatalf("triage output missing trace id: %q", stdout.String())
+		}
+		loaded, err := profiler.LoadFile(outPath)
+		if err != nil {
+			t.Fatalf("LoadFile(%q): %v", outPath, err)
+		}
+		if len(loaded.Spans) != 1 || loaded.Spans[0].SpanID != "obs-1" {
+			t.Fatalf("loaded spans = %+v, want 1 span obs-1", loaded.Spans)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = Run([]string{
+			"ingest", "pull",
+			"--backend", "langfuse",
+			"--trace", "tr-lf-1",
+			"--url", srv.URL,
+			"--triage",
+			"--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("triage --json exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var summary model.TraceSummary
+		if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+			t.Fatalf("invalid summary JSON: %v\nraw=%s", err, stdout.String())
+		}
+		if summary.TraceID != "tr-lf-1" || summary.SpanCount != 1 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+
+	t.Run("tempo_pull_json_and_out", func(t *testing.T) {
+		t.Setenv("TEMPO_TOKEN", "dummy_"+strings.Repeat("t", 16))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/traces/tr-tempo-1" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"batches": [{
+						"scopeSpans": [{
+							"spans": [{
+								"traceId": "tr-tempo-1",
+								"spanId": "sp-tempo-1",
+								"name": "tool_lookup",
+								"startTimeUnixNano": "1735689600000000000",
+								"endTimeUnixNano": "1735689601000000000",
+								"attributes": [
+									{"key": "gen_ai.operation.name", "value": {"stringValue": "execute_tool"}}
+								]
+							}]
+						}]
+					}]
+				}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		outPath := filepath.Join(t.TempDir(), "tempo.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"ingest", "pull",
+			"--backend", "tempo",
+			"--trace", "tr-tempo-1",
+			"--url", srv.URL,
+			"--out", outPath,
+			"--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var res ingestPullResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("invalid pull JSON: %v\nraw=%s", err, stdout.String())
+		}
+		if res.Backend != "tempo" || res.SpanCount != 1 {
+			t.Fatalf("unexpected pull result: %+v", res)
+		}
+		if _, err := profiler.LoadFile(outPath); err != nil {
+			t.Fatalf("LoadFile(%q): %v", outPath, err)
+		}
+	})
+}
+
+func TestPhase2IngestOTLPNonLoopbackRefusal(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"ingest", "otlp", "--addr", "0.0.0.0:4318"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for non-loopback OTLP bind without auth")
+	}
+	if stderr.Len() == 0 {
+		t.Fatalf("expected refusal message on stderr")
+	}
+}
+
+func TestPhase2SliceCommand(t *testing.T) {
+	apiKey := "sk-" + "proj-" + strings.Repeat("z", 24)
+	bearer := "Bearer " + "dummy_" + strings.Repeat("q", 16)
+	email := "ops.user" + "@" + "example.com"
+
+	tracePath := filepath.Join(t.TempDir(), "payloads.jsonl")
+	rec := map[string]any{
+		"span_id": "s-slice-1",
+		"input":   "line1 " + bearer + "\nline2 " + email + "\nline3 trailing",
+		"output":  "result key=" + apiKey,
+	}
+	rawLine, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal fixture: %v", err)
+	}
+	if err := os.WriteFile(tracePath, append(rawLine, '\n'), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	t.Run("local_default_redacted_json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"slice", "--file", tracePath, "--id", "s-slice-1", "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var got ingest.PayloadSlice
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if !got.Redacted || got.RedactedCount != 3 {
+			t.Fatalf("redacted=%v count=%d, want true / 3", got.Redacted, got.RedactedCount)
+		}
+		for _, secret := range []string{apiKey, bearer, email} {
+			if strings.Contains(got.InputSlice, secret) || strings.Contains(got.OutputSlice, secret) {
+				t.Fatalf("secret leaked in default slice output")
+			}
+		}
+	})
+
+	t.Run("local_no_redact_and_caps", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"slice", "--file", tracePath, "--id", "s-slice-1",
+			"--max-lines", "2", "--max-bytes", "40", "--no-redact", "--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var got ingest.PayloadSlice
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if got.Redacted || got.RedactedCount != 0 {
+			t.Fatalf("redacted=%v count=%d, want false / 0", got.Redacted, got.RedactedCount)
+		}
+		if !got.InputTruncated || len(got.InputSlice) > 40 {
+			t.Fatalf("expected bounded input slice <= 40 bytes, got len=%d truncated=%v", len(got.InputSlice), got.InputTruncated)
+		}
+	})
+
+	t.Run("local_human_output", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"slice", "--file", tracePath, "--id", "s-slice-1"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Span: s-slice-1") || !strings.Contains(out, "--- INPUT ---") || !strings.Contains(out, "[REDACTED_API_KEY]") {
+			t.Fatalf("unexpected human slice output: %q", out)
+		}
+	})
+
+	t.Run("remote_backend_langfuse", func(t *testing.T) {
+		t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-"+strings.Repeat("c", 16))
+		t.Setenv("LANGFUSE_SECRET_KEY", "sk-lf-"+strings.Repeat("d", 16))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/public/observations/obs-9" {
+				w.Header().Set("Content-Type", "application/json")
+				payload, _ := json.Marshal(map[string]any{
+					"id":     "obs-9",
+					"input":  "contact " + email,
+					"output": "token " + apiKey,
+				})
+				_, _ = w.Write(payload)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"slice",
+			"--backend", "langfuse",
+			"--trace", "tr-lf-9",
+			"--id", "obs-9",
+			"--url", srv.URL,
+			"--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var got ingest.PayloadSlice
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if !got.Redacted || got.RedactedCount != 2 {
+			t.Fatalf("redacted=%v count=%d, want true / 2", got.Redacted, got.RedactedCount)
+		}
+		if strings.Contains(got.OutputSlice, apiKey) || strings.Contains(got.InputSlice, email) {
+			t.Fatalf("remote slice leaked unredacted data: %+v", got)
+		}
+	})
 }

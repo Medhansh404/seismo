@@ -1,0 +1,178 @@
+package ingest
+
+import (
+	"context"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Medhansh404/seismo/internal/model"
+	"github.com/Medhansh404/seismo/internal/redact"
+)
+
+// ListOptions filters trace discovery queries on external or local connectors.
+type ListOptions struct {
+	Limit   int
+	Since   time.Time
+	Project string
+}
+
+// TraceMeta summarizes a discoverable trace without loading its spans.
+type TraceMeta struct {
+	TraceID    string    `json:"trace_id"`
+	Name       string    `json:"name,omitempty"`
+	Source     string    `json:"source"`
+	StartTime  time.Time `json:"start_time"`
+	SpanCount  int       `json:"span_count,omitempty"`
+	CostUSD    float64   `json:"cost_usd,omitempty"`
+	ErrorCount int       `json:"error_count,omitempty"`
+}
+
+// RawPayload holds unredacted input/output bodies fetched lazily at Zoom 3.
+type RawPayload struct {
+	SpanID   string            `json:"span_id"`
+	Input    string            `json:"input,omitempty"`
+	Output   string            `json:"output,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// SliceOptions bounds and optionally disables default redaction for Zoom 3 slices.
+type SliceOptions struct {
+	MaxBytes    int
+	MaxLines    int
+	OffsetBytes int
+	NoRedact    bool
+	Redactor    *redact.Redactor
+}
+
+// PayloadSlice is the bounded, redacted Zoom 3 output returned to CLI, MCP, or UI.
+type PayloadSlice struct {
+	SpanID           string `json:"span_id"`
+	InputSlice       string `json:"input_slice,omitempty"`
+	OutputSlice      string `json:"output_slice,omitempty"`
+	InputTruncated   bool   `json:"input_truncated"`
+	OutputTruncated  bool   `json:"output_truncated"`
+	InputTotalBytes  int    `json:"input_total_bytes"`
+	OutputTotalBytes int    `json:"output_total_bytes"`
+	RedactedCount    int    `json:"redacted_count"`
+	Redacted         bool   `json:"redacted"`
+}
+
+// Connector defines the read-only Header-First ingestion contract across backends.
+type Connector interface {
+	Name() string
+	ListTraces(ctx context.Context, opts ListOptions) ([]TraceMeta, error)
+	FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error)
+	FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error)
+}
+
+// IsLoopbackAddr reports whether addr binds strictly to a loopback host.
+func IsLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = strings.Trim(addr, "[]")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// NormalizeOTelAttributes maps OTel GenAI and OpenInference attributes to canonical fields.
+func NormalizeOTelAttributes(attrs map[string]string, name string) (model.SpanKind, string, string, string, model.TokenUsage, float64, float64) {
+	modelName := firstAttr(attrs, "gen_ai.request.model", "gen_ai.response.model", "llm.model_name", "model")
+	provider := firstAttr(attrs, "gen_ai.system", "gen_ai.provider.name", "llm.provider", "provider")
+	workflowNode := firstAttr(attrs, "gen_ai.agent.name", "langgraph.node", "crewai.agent.role", "workflow.node", "openinference.node")
+
+	tokens := model.TokenUsage{
+		Input:         firstInt64Attr(attrs, "gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"),
+		Output:        firstInt64Attr(attrs, "gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"),
+		Reasoning:     firstInt64Attr(attrs, "gen_ai.usage.reasoning_tokens", "llm.token_count.completion_details.reasoning"),
+		CachedInput:   firstInt64Attr(attrs, "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cached_input_tokens", "llm.token_count.prompt_details.cache_read"),
+		UncachedInput: firstInt64Attr(attrs, "gen_ai.usage.uncached_input_tokens"),
+	}
+	if tokens.UncachedInput == 0 && tokens.Input > 0 && tokens.CachedInput > 0 && tokens.Input >= tokens.CachedInput {
+		tokens.UncachedInput = tokens.Input - tokens.CachedInput
+	}
+
+	costUSD := firstFloat64Attr(attrs, "gen_ai.usage.cost", "llm.cost.total", "cost_usd")
+	ttftMs := firstFloat64Attr(attrs, "gen_ai.server.time_to_first_token_ms", "llm.ttft_ms", "ttft_ms")
+	if ttftMs == 0 {
+		if sec := firstFloat64Attr(attrs, "gen_ai.server.time_to_first_token"); sec > 0 {
+			ttftMs = sec * 1000.0
+		}
+	}
+
+	kind := classifyOTelKind(attrs, name, modelName)
+	return kind, modelName, provider, workflowNode, tokens, costUSD, ttftMs
+}
+
+func classifyOTelKind(attrs map[string]string, name, modelName string) model.SpanKind {
+	rawKind := strings.ToLower(firstAttr(attrs, "openinference.span.kind", "gen_ai.operation.name", "mlflow.spanType", "span.kind.genai"))
+	switch rawKind {
+	case "llm", "chat", "chat_model", "completion", "text_completion", "generate_content", "generation":
+		return model.SpanKindLLM
+	case "tool", "execute_tool", "function":
+		return model.SpanKindTool
+	case "agent", "invoke_agent":
+		return model.SpanKindAgent
+	case "chain", "workflow", "graph":
+		return model.SpanKindWorkflow
+	case "retriever", "retrieval", "embedding":
+		return model.SpanKindRetrieval
+	case "guardrail", "evaluator":
+		return model.SpanKindGuardrail
+	case "wait", "sleep", "idle":
+		return model.SpanKindWait
+	}
+	if modelName != "" {
+		return model.SpanKindLLM
+	}
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "tool"):
+		return model.SpanKindTool
+	case strings.Contains(lower, "agent"):
+		return model.SpanKindAgent
+	case strings.Contains(lower, "retriev"):
+		return model.SpanKindRetrieval
+	case strings.Contains(lower, "workflow") || strings.Contains(lower, "chain"):
+		return model.SpanKindWorkflow
+	default:
+		return model.SpanKindUnknown
+	}
+}
+
+func firstAttr(attrs map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(attrs[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstInt64Attr(attrs map[string]string, keys ...string) int64 {
+	for _, k := range keys {
+		if raw := strings.TrimSpace(attrs[k]); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func firstFloat64Attr(attrs map[string]string, keys ...string) float64 {
+	for _, k := range keys {
+		if raw := strings.TrimSpace(attrs[k]); raw != "" {
+			if f, err := strconv.ParseFloat(raw, 64); err == nil && f >= 0 {
+				return f
+			}
+		}
+	}
+	return 0
+}

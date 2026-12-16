@@ -2,15 +2,20 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
 	"github.com/Medhansh404/seismo/internal/version"
@@ -24,12 +29,6 @@ type stubCommand struct {
 }
 
 var plannedCommands = map[string]stubCommand{
-	"ingest": {
-		Name:    "ingest",
-		Phase:   "Phase 2",
-		Status:  "planned",
-		Summary: "Read-only external pull connectors (Langfuse, LangSmith, MLflow, OTel) and local OTLP receiver.",
-	},
 	"mcp": {
 		Name:    "mcp",
 		Phase:   "Phase 3",
@@ -77,6 +76,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runDiff(rest, stdout, stderr)
 	case "span":
 		return runSpan(rest, stdout, stderr)
+	case "ingest":
+		return runIngest(rest, stdout, stderr)
+	case "slice":
+		return runSlice(rest, stdout, stderr)
 	}
 
 	if stub, ok := plannedCommands[cmd]; ok {
@@ -550,6 +553,321 @@ func runSpan(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type ingestPullResult struct {
+	TraceID   string             `json:"trace_id"`
+	Backend   string             `json:"backend"`
+	SpanCount int                `json:"span_count"`
+	OutPath   string             `json:"out_path,omitempty"`
+	Spans     []model.SpanHeader `json:"spans"`
+}
+
+func runIngest(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo ingest <pull|otlp> [flags]"
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "seismo ingest: subcommand required (pull or otlp)\n%s\n", usage)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprintln(stdout, usage)
+		fmt.Fprintln(stdout, "  pull   Pull trace headers from langfuse|langsmith|mlflow|tempo|clickhouse")
+		fmt.Fprintln(stdout, "  otlp   Start loopback-guarded local OTLP/HTTP trace receiver")
+		return 0
+	case "pull":
+		return runIngestPull(args[1:], stdout, stderr)
+	case "otlp":
+		return runIngestOTLP(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "seismo ingest: unknown subcommand %q\n%s\n", args[0], usage)
+		return 2
+	}
+}
+
+func runIngestPull(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo ingest pull --backend langfuse|langsmith|mlflow|tempo|clickhouse --trace <id> [--url ...] [--project ...] [--out <file.jsonl>] [--triage] [--json]"
+	fs := flag.NewFlagSet("seismo ingest pull", flag.ContinueOnError)
+	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
+	traceID := fs.String("trace", "", "Trace ID to fetch")
+	baseURL := fs.String("url", "", "Backend base URL")
+	project := fs.String("project", "", "Project name (LangSmith)")
+	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
+	database := fs.String("database", "", "Database name (ClickHouse)")
+	table := fs.String("table", "", "Table name (ClickHouse)")
+	outPath := fs.String("out", "", "Write pulled headers as JSONL to path")
+	doTriage := fs.Bool("triage", false, "Run Zoom 0 triage on pulled trace")
+	asJSON := fs.Bool("json", false, "Output result as JSON")
+
+	if code, ok := parseFlags("ingest pull", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+	if strings.TrimSpace(*backend) == "" || strings.TrimSpace(*traceID) == "" {
+		fmt.Fprintf(stderr, "seismo ingest pull: --backend and --trace are required\n%s\n", usage)
+		return 2
+	}
+
+	conn, err := buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	headers, err := conn.FetchHeaders(ctx, *traceID)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+		return 1
+	}
+
+	if strings.TrimSpace(*outPath) != "" {
+		if err := writeHeadersJSONL(*outPath, headers); err != nil {
+			fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+			return 1
+		}
+	}
+
+	if *doTriage {
+		trace, err := profiler.NewTrace(*traceID, conn.Name(), headers)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+			return 1
+		}
+		summary := profiler.Triage(trace, profiler.DefaultConfig())
+		if *asJSON {
+			if err := writeJSON(stdout, summary); err != nil {
+				fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		out := profiler.FormatTriageCompact(summary)
+		if !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+		fmt.Fprint(stdout, out)
+		return 0
+	}
+
+	if headers == nil {
+		headers = []model.SpanHeader{}
+	}
+	if *asJSON {
+		res := ingestPullResult{
+			TraceID:   *traceID,
+			Backend:   conn.Name(),
+			SpanCount: len(headers),
+			OutPath:   *outPath,
+			Spans:     headers,
+		}
+		if err := writeJSON(stdout, res); err != nil {
+			fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Pulled %d spans for trace %s from %s\n", len(headers), *traceID, conn.Name())
+	if strings.TrimSpace(*outPath) != "" {
+		fmt.Fprintf(stdout, "Wrote %s\n", *outPath)
+	}
+	return 0
+}
+
+func runIngestOTLP(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo ingest otlp [--addr 127.0.0.1:4318] [--auth-token ...] [--behind-proxy] [--max-traces 100]"
+	fs := flag.NewFlagSet("seismo ingest otlp", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:4318", "Listen address (loopback by default)")
+	authToken := fs.String("auth-token", "", "Bearer auth token required for non-loopback binds")
+	behindProxy := fs.Bool("behind-proxy", false, "Acknowledge reverse-proxy auth for non-loopback binds")
+	maxTraces := fs.Int("max-traces", 100, "Maximum traces held in memory")
+	ttl := fs.Duration("ttl", time.Hour, "Retention TTL for in-memory traces")
+
+	if code, ok := parseFlags("ingest otlp", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	store := ingest.NewMemoryStore(*maxTraces, *ttl)
+	recv, err := ingest.NewOTLPReceiver(ingest.OTLPConfig{
+		Addr:        *addr,
+		AuthToken:   *authToken,
+		BehindProxy: *behindProxy,
+		Store:       store,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo ingest otlp: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Fprintf(stdout, "seismo ingest otlp: listening on %s\n", *addr)
+	if err := recv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "seismo ingest otlp: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runSlice(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo slice (--file <path> | --backend <name> --trace <id>) --id <span_id> [--max-bytes 4096] [--max-lines 80] [--offset 0] [--no-redact] [--json]"
+	fs := flag.NewFlagSet("seismo slice", flag.ContinueOnError)
+	filePath := fs.String("file", "", "Path to local trace file")
+	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
+	traceID := fs.String("trace", "", "Trace ID (required with --backend)")
+	baseURL := fs.String("url", "", "Backend base URL")
+	project := fs.String("project", "", "Project name (LangSmith)")
+	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
+	database := fs.String("database", "", "Database name (ClickHouse)")
+	table := fs.String("table", "", "Table name (ClickHouse)")
+	spanID := fs.String("id", "", "Span ID to slice")
+	maxBytes := fs.Int("max-bytes", 4096, "Maximum bytes per input/output slice")
+	maxLines := fs.Int("max-lines", 80, "Maximum lines per input/output slice")
+	offset := fs.Int("offset", 0, "Byte offset into raw input/output")
+	noRedact := fs.Bool("no-redact", false, "Disable default outbound secret/PII redaction")
+	asJSON := fs.Bool("json", false, "Output PayloadSlice as JSON")
+
+	if code, ok := parseFlags("slice", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	hasFile := strings.TrimSpace(*filePath) != ""
+	hasBackend := strings.TrimSpace(*backend) != ""
+	if strings.TrimSpace(*spanID) == "" || hasFile == hasBackend {
+		fmt.Fprintf(stderr, "seismo slice: --id and exactly one of --file or --backend are required\n%s\n", usage)
+		return 2
+	}
+	if hasBackend && strings.TrimSpace(*traceID) == "" {
+		fmt.Fprintf(stderr, "seismo slice: --trace is required with --backend\n%s\n", usage)
+		return 2
+	}
+
+	var raw ingest.RawPayload
+	var err error
+	if hasFile {
+		raw, err = ingest.LoadPayloadFromFile(*filePath, *spanID)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+			return 1
+		}
+	} else {
+		conn, cerr := buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
+		if cerr != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", cerr)
+			return 2
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		raw, err = conn.FetchPayload(ctx, model.PayloadRef{
+			Backend: conn.Name(),
+			TraceID: *traceID,
+			SpanID:  *spanID,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+			return 1
+		}
+	}
+
+	sliced := ingest.SlicePayload(raw, ingest.SliceOptions{
+		MaxBytes:    *maxBytes,
+		MaxLines:    *maxLines,
+		OffsetBytes: *offset,
+		NoRedact:    *noRedact,
+	})
+
+	if *asJSON {
+		if err := writeJSON(stdout, sliced); err != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Span: %s | redacted=%v (count=%d) | input=%dB (truncated=%v) | output=%dB (truncated=%v)\n",
+		sliced.SpanID, sliced.Redacted, sliced.RedactedCount,
+		sliced.InputTotalBytes, sliced.InputTruncated,
+		sliced.OutputTotalBytes, sliced.OutputTruncated)
+	if sliced.InputSlice != "" || sliced.InputTotalBytes > 0 {
+		fmt.Fprintf(stdout, "--- INPUT ---\n%s\n", sliced.InputSlice)
+	}
+	if sliced.OutputSlice != "" || sliced.OutputTotalBytes > 0 {
+		fmt.Fprintf(stdout, "--- OUTPUT ---\n%s\n", sliced.OutputSlice)
+	}
+	return 0
+}
+
+func buildConnector(backend, baseURL, project, experiment, database, table string) (ingest.Connector, error) {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "langfuse":
+		url := firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL"))
+		return ingest.NewLangfuseConnector(ingest.LangfuseConfig{
+			BaseURL:   url,
+			PublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
+			SecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
+		})
+	case "langsmith":
+		url := firstNonEmpty(baseURL, os.Getenv("LANGSMITH_ENDPOINT"))
+		proj := firstNonEmpty(project, os.Getenv("LANGSMITH_PROJECT"))
+		return ingest.NewLangSmithConnector(ingest.LangSmithConfig{
+			BaseURL: url,
+			APIKey:  os.Getenv("LANGSMITH_API_KEY"),
+			Project: proj,
+		})
+	case "mlflow":
+		url := firstNonEmpty(baseURL, os.Getenv("MLFLOW_TRACKING_URI"))
+		exp := firstNonEmpty(experiment, os.Getenv("MLFLOW_EXPERIMENT_ID"))
+		return ingest.NewMLflowConnector(ingest.MLflowConfig{
+			BaseURL:      url,
+			Token:        os.Getenv("MLFLOW_TRACKING_TOKEN"),
+			ExperimentID: exp,
+		})
+	case "tempo":
+		url := firstNonEmpty(baseURL, os.Getenv("TEMPO_URL"))
+		return ingest.NewTempoConnector(ingest.TempoConfig{
+			BaseURL: url,
+			Token:   os.Getenv("TEMPO_TOKEN"),
+		})
+	case "clickhouse":
+		url := firstNonEmpty(baseURL, os.Getenv("CLICKHOUSE_URL"))
+		return ingest.NewClickHouseConnector(ingest.ClickHouseConfig{
+			BaseURL:  url,
+			Database: database,
+			Table:    table,
+			User:     os.Getenv("CLICKHOUSE_USER"),
+			Password: os.Getenv("CLICKHOUSE_PASSWORD"),
+		})
+	default:
+		return nil, fmt.Errorf("unsupported backend %q (expected langfuse|langsmith|mlflow|tempo|clickhouse)", backend)
+	}
+}
+
+func writeHeadersJSONL(path string, headers []model.SpanHeader) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("create output file %q: %w", path, err)
+	}
+	defer f.Close()
+
+	enc := json.NewEncoder(f)
+	for _, h := range headers {
+		if err := enc.Encode(h); err != nil {
+			return fmt.Errorf("write header %q: %w", h.SpanID, err)
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func runVersion(args []string, stdout, stderr io.Writer) int {
 	asJSON := false
 	for _, arg := range args {
@@ -640,12 +958,15 @@ Phase 1 Profiler Commands (support --json):
   diff       Structural and economic regression diff between two traces
   span       Zoom 2 structural inspection for a single span
 
+Phase 2 Ingestion & Zoom 3 Slicing Commands (support --json):
+  ingest     Read-only external pull connectors (pull) & loopback OTLP receiver (otlp)
+  slice      Zoom 3 bounded, default-redacted payload slice for a single span
+
 Utility Commands:
   version    Print version and build metadata (supports --json)
   help       Show this help message
 
-Roadmap Commands (Phase 2-4 stubs, support --json):
-  ingest     External pull connectors & local OTLP receiver (Phase 2)
+Roadmap Commands (Phase 3-4 stubs, support --json):
   mcp        Zero-port stdio MCP server for debugging agents (Phase 3)
   ui         Loopback-only embedded Canvas/WebGL UI (Phase 4)
 `)

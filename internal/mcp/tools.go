@@ -26,52 +26,52 @@ func ToolDefinitions() []Tool {
 	return []Tool{
 		{
 			Name:        "triage",
-			Description: "Zoom 0 MRI (<=300 tok): wall/active, gaps, anomalies.",
+			Description: "Compact trace summary (<=300 tok): active/wall time, idle gaps, top anomalies.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"},"format":{"type":"string"}}}`),
 		},
 		{
 			Name:        "profile",
-			Description: "Zoom 0-1 cost, token, cache, latency breakdown.",
+			Description: "Detailed breakdowns by model, kind, node, critical path, and state graph.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"}}}`),
 		},
 		{
 			Name:        "hotspots",
-			Description: "Zoom 1 top offenders (tokens|cost|duration|p95|cache_misses|errors).",
+			Description: "Top spans or nodes by tokens, cost, duration, p95, cache_misses, or errors.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"by":{"type":"string"},"limit":{"type":"integer"}}}`),
 		},
 		{
 			Name:        "errors",
-			Description: "Zoom 1 deduplicated error groups with root cause.",
+			Description: "Deduplicated error groups with counts and earliest root cause.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"}}}`),
 		},
 		{
 			Name:        "episodes",
-			Description: "Zoom 1 active episodes split by idle gaps.",
+			Description: "Active execution bursts segmented across idle gaps.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"}}}`),
 		},
 		{
 			Name:        "graph",
-			Description: "Zoom 1 compressed weighted state graph.",
+			Description: "Compressed state-transition graph showing loops, token share, and errors.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"}}}`),
 		},
 		{
 			Name:        "diff",
-			Description: "Zoom 0-1 regression diff between base and head.",
+			Description: "Compare base vs head traces for token, cost, latency, and error regressions.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"base":{"type":"string"},"head":{"type":"string"},"backend":{"type":"string"},"base_trace":{"type":"string"},"head_trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"}}}`),
 		},
 		{
 			Name:        "span",
-			Description: "Zoom 2 span detail and neighborhood (no payload).",
+			Description: "Metadata, self-time, and parent/child links for one span (no payload).",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"span_id":{"type":"string"},"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"}},"required":["span_id"]}`),
 		},
 		{
 			Name:        "slice",
-			Description: "Zoom 3 bounded, redacted payload slice for one span.",
+			Description: "Bounded, PII-redacted input/output text slice for one span.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"span_id":{"type":"string"},"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"max_bytes":{"type":"integer"},"max_lines":{"type":"integer"},"offset":{"type":"integer"},"no_redact":{"type":"boolean"}},"required":["span_id"]}`),
 		},
 		{
 			Name:        "sql",
-			Description: "Zoom 1-2 read-only SQL over spans table.",
+			Description: "Run read-only SELECT SQL over the spans metadata table.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`),
 		},
 	}

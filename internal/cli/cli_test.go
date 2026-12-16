@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
 	"github.com/Medhansh404/seismo/internal/version"
@@ -69,7 +70,7 @@ func TestRunHelpVariants(t *testing.T) {
 }
 
 func TestRunPlannedSubcommands(t *testing.T) {
-	commands := []string{"mcp", "ui"}
+	commands := []string{"ui"}
 
 	for _, cmd := range commands {
 		t.Run(cmd+"_plain", func(t *testing.T) {
@@ -451,6 +452,10 @@ func TestPhase1MissingRequiredFlagsReturnExit2(t *testing.T) {
 		{"slice"},
 		{"slice", "--id", "span-001"},
 		{"slice", "--backend", "tempo", "--id", "span-001"},
+		{"sql"},
+		{"sql", "--file", filepath.Clean(multidayFixture)},
+		{"sql", "--query", "SELECT * FROM spans"},
+		{"mcp", "--backend", "tempo"},
 	}
 
 	for _, args := range cases {
@@ -718,6 +723,140 @@ func TestPhase2SliceCommand(t *testing.T) {
 		}
 		if strings.Contains(got.OutputSlice, apiKey) || strings.Contains(got.InputSlice, email) {
 			t.Fatalf("remote slice leaked unredacted data: %+v", got)
+		}
+	})
+}
+
+func TestPhase3SQLCommand(t *testing.T) {
+	path := filepath.Clean(multidayFixture)
+
+	t.Run("tabular_output", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"sql", "--file", path,
+			"--query", "SELECT span_id, kind, total_tokens FROM spans ORDER BY total_tokens DESC LIMIT 5",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "span_id") || !strings.Contains(out, "total_tokens") {
+			t.Fatalf("tabular output missing column headers: %q", out)
+		}
+		if len(strings.Split(strings.TrimSpace(out), "\n")) < 2 {
+			t.Fatalf("expected header and data rows, got: %q", out)
+		}
+	})
+
+	t.Run("json_output", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"sql", "--file", path,
+			"--query", "SELECT kind, COUNT(*) AS cnt FROM spans GROUP BY kind ORDER BY cnt DESC",
+			"--limit", "10",
+			"--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var res profiler.QueryResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("invalid JSON: %v\nraw: %s", err, stdout.String())
+		}
+		if res.RowCount == 0 || len(res.Columns) != 2 || res.Columns[0] != "kind" {
+			t.Fatalf("unexpected query result: %+v", res)
+		}
+	})
+
+	t.Run("write_query_rejected", func(t *testing.T) {
+		for _, q := range []string{
+			"DELETE FROM spans",
+			"DROP TABLE spans",
+			"SELECT * FROM spans; DELETE FROM spans",
+		} {
+			var stdout, stderr bytes.Buffer
+			code := Run([]string{"sql", "--file", path, "--query", q}, &stdout, &stderr)
+			if code != 2 {
+				t.Errorf("query=%q exit code = %d, want 2 (stdout=%q stderr=%q)", q, code, stdout.String(), stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Errorf("query=%q expected error message on stderr", q)
+			}
+		}
+	})
+}
+
+func TestPhase3MCPCommand(t *testing.T) {
+	path := filepath.Clean(multidayFixture)
+
+	t.Run("help", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"mcp", "--help"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Usage: seismo mcp") {
+			t.Fatalf("unexpected help output: %q", stdout.String())
+		}
+	})
+
+	t.Run("stdio_session", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"triage","arguments":{}}}`,
+		}, "\n") + "\n"
+
+		var stdout, stderr bytes.Buffer
+		code := RunWithIO([]string{"mcp", "--file", path}, strings.NewReader(input), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+
+		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("got %d JSON-RPC responses, want 3:\n%s", len(lines), stdout.String())
+		}
+
+		var initResp struct {
+			ID     int `json:"id"`
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+			t.Fatalf("unmarshal initialize response: %v\nraw=%s", err, lines[0])
+		}
+		if initResp.ID != 1 || initResp.Result.ProtocolVersion != mcp.ProtocolVersion {
+			t.Fatalf("unexpected initialize response: %+v", initResp)
+		}
+
+		var listResp struct {
+			ID     int `json:"id"`
+			Result struct {
+				Tools []mcp.Tool `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+			t.Fatalf("unmarshal tools/list response: %v\nraw=%s", err, lines[1])
+		}
+		if listResp.ID != 2 || len(listResp.Result.Tools) != 10 {
+			t.Fatalf("tools/list got id=%d tools=%d, want id=2 tools=10", listResp.ID, len(listResp.Result.Tools))
+		}
+
+		var callResp struct {
+			ID     int                `json:"id"`
+			Result mcp.CallToolResult `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines[2]), &callResp); err != nil {
+			t.Fatalf("unmarshal tools/call response: %v\nraw=%s", err, lines[2])
+		}
+		if callResp.ID != 3 || callResp.Result.IsError || len(callResp.Result.Content) == 0 {
+			t.Fatalf("unexpected triage call response: %+v", callResp)
+		}
+		if !strings.Contains(callResp.Result.Content[0].Text, "trace-multiday-001") {
+			t.Fatalf("triage output missing trace id: %q", callResp.Result.Content[0].Text)
 		}
 	})
 }

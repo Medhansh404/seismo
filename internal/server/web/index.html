@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>seismo — Trace Profiler</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">seismo</span>
+      </div>
+      <div id="trace-badge" class="trace-badge">Loading trace…</div>
+    </div>
+
+    <div id="kpi-bar" class="kpi-bar" aria-label="Trace KPIs"></div>
+
+    <div class="topbar-actions">
+      <button type="button" id="upload-btn" class="btn btn-subtle" title="Load JSONL trace file">
+        Upload JSONL
+      </button>
+      <input type="file" id="upload-input" class="hidden" accept=".jsonl,.json">
+      <button type="button" id="theme-toggle" class="btn btn-icon" title="Toggle light or dark theme" aria-label="Toggle theme">
+        Light
+      </button>
+    </div>
+  </header>
+
+  <section class="mri-section" aria-label="Run MRI Timeline">
+    <div class="mri-header">
+      <div class="mri-title-group">
+        <span class="section-eyebrow">Run MRI</span>
+        <span class="mri-hint">Folded active-time profile · click to inspect</span>
+      </div>
+      <div id="episode-filter-pill" class="filter-pill hidden">
+        <span class="filter-pill-label">Episode filter</span>
+        <button type="button" id="clear-episode-btn" class="filter-pill-clear" aria-label="Clear episode filter">×</button>
+      </div>
+    </div>
+
+    <div class="mri-canvas-wrap">
+      <canvas id="mri-canvas" class="mri-canvas"></canvas>
+    </div>
+
+    <div class="mri-footer">
+      <div class="mri-strip-group">
+        <span class="strip-label">Idle Gaps</span>
+        <div id="mri-gaps" class="chip-row"></div>
+      </div>
+      <div class="mri-strip-group mri-strip-group-grow">
+        <span class="strip-label">Anomalies</span>
+        <div id="mri-anomalies" class="chip-row"></div>
+      </div>
+    </div>
+  </section>
+
+  <nav id="tab-nav" class="tab-nav" aria-label="Profiler Views">
+    <button type="button" class="tab-btn active" data-tab="overview">
+      <span>Overview &amp; Episodes</span>
+      <kbd>1</kbd>
+    </button>
+    <button type="button" class="tab-btn" data-tab="graph">
+      <span>State Graph</span>
+      <kbd>2</kbd>
+    </button>
+    <button type="button" class="tab-btn" data-tab="flamegraph">
+      <span>Flamegraph</span>
+      <kbd>3</kbd>
+    </button>
+    <button type="button" class="tab-btn" data-tab="hotspots">
+      <span>Hotspots &amp; Errors</span>
+      <kbd>4</kbd>
+    </button>
+    <button type="button" class="tab-btn" data-tab="sql">
+      <span>SQL Explorer</span>
+      <kbd>5</kbd>
+    </button>
+    <button type="button" class="tab-btn" data-tab="cards">
+      <span>Metric Cards</span>
+      <kbd>6</kbd>
+    </button>
+  </nav>
+
+  <main class="workspace">
+    <section id="view-overview" class="view-panel active" aria-label="Overview and Episodes">
+      <div class="panel-block">
+        <div class="panel-header">
+          <h2 class="panel-title">Critical Path</h2>
+          <span class="panel-meta">Dominant latency chain across active episodes</span>
+        </div>
+        <div id="critical-path-bar" class="critical-path-bar"></div>
+      </div>
+
+      <div class="panel-block">
+        <div class="panel-header">
+          <h2 class="panel-title">Active Episodes</h2>
+          <span class="panel-meta">Click an episode to scope the Flamegraph</span>
+        </div>
+        <div id="episodes-grid" class="episodes-grid"></div>
+      </div>
+
+      <div class="panel-block">
+        <div class="panel-header">
+          <h2 class="panel-title">Breakdowns</h2>
+          <span class="panel-meta">Distribution by model, span kind, and node</span>
+        </div>
+        <div id="breakdowns-container" class="breakdowns-container"></div>
+      </div>
+    </section>
+
+    <section id="view-graph" class="view-panel" aria-label="State Graph">
+      <div class="view-toolbar">
+        <div class="toolbar-left">
+          <h2 class="panel-title">State Transition Graph</h2>
+          <span id="graph-stats" class="toolbar-meta"></span>
+        </div>
+        <span class="toolbar-hint">Self-loops highlight retry cycles · rose edges indicate errors</span>
+      </div>
+
+      <div class="canvas-surface graph-canvas-wrap">
+        <canvas id="graph-canvas" class="graph-canvas"></canvas>
+      </div>
+
+      <div class="panel-block">
+        <div class="panel-header">
+          <h2 class="panel-title">Transition Edges</h2>
+        </div>
+        <div id="graph-edges-table" class="table-container"></div>
+      </div>
+    </section>
+
+    <section id="view-flamegraph" class="view-panel" aria-label="Flamegraph">
+      <div class="view-toolbar">
+        <div class="toolbar-left">
+          <div class="segmented-control" role="group" aria-label="Flamegraph currency">
+            <button type="button" class="seg-btn active" data-currency="time">Time</button>
+            <button type="button" class="seg-btn" data-currency="tokens">Tokens</button>
+            <button type="button" class="seg-btn" data-currency="cost">Cost</button>
+          </div>
+          <button type="button" id="flame-reset-btn" class="btn btn-subtle">Reset Zoom</button>
+          <span id="flame-scope-label" class="toolbar-meta">All spans</span>
+        </div>
+        <span class="toolbar-hint">Wheel to zoom · drag to pan · double-click to focus · <kbd>T</kbd> cycle currency</span>
+      </div>
+
+      <div class="canvas-surface flame-canvas-wrap">
+        <canvas id="flame-canvas" class="flame-canvas"></canvas>
+      </div>
+    </section>
+
+    <section id="view-hotspots" class="view-panel" aria-label="Hotspots and Errors">
+      <div class="view-toolbar">
+        <div class="segmented-control" role="group" aria-label="Hotspot ranking metric">
+          <button type="button" class="seg-btn active" data-metric="tokens">Tokens</button>
+          <button type="button" class="seg-btn" data-metric="cost">Cost</button>
+          <button type="button" class="seg-btn" data-metric="duration">Duration</button>
+          <button type="button" class="seg-btn" data-metric="p95">P95</button>
+          <button type="button" class="seg-btn" data-metric="cache_misses">Cache Misses</button>
+          <button type="button" class="seg-btn" data-metric="errors">Errors</button>
+        </div>
+        <span class="toolbar-hint">Click any row to open Span Inspector</span>
+      </div>
+
+      <div class="split-grid">
+        <div class="panel-block">
+          <div class="panel-header">
+            <h2 class="panel-title">Top Hotspots</h2>
+          </div>
+          <div id="hotspots-table" class="table-container"></div>
+        </div>
+
+        <div class="panel-block">
+          <div class="panel-header">
+            <h2 class="panel-title">Errors &amp; Failures</h2>
+          </div>
+          <div id="errors-list" class="errors-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-sql" class="view-panel" aria-label="SQL Explorer">
+      <div class="panel-block sql-editor-block">
+        <div class="panel-header">
+          <h2 class="panel-title">SQL Explorer</h2>
+          <div id="sql-presets" class="chip-row"></div>
+        </div>
+
+        <textarea id="sql-input" class="sql-input" rows="4" spellcheck="false" placeholder="SELECT span_id, name, kind, total_tokens, duration_ms FROM spans ORDER BY total_tokens DESC LIMIT 25"></textarea>
+
+        <div class="sql-actions">
+          <button type="button" id="sql-run-btn" class="btn btn-primary">Run Query</button>
+          <span id="sql-status" class="toolbar-meta"></span>
+        </div>
+      </div>
+
+      <div class="panel-block">
+        <div id="sql-results" class="table-container"></div>
+      </div>
+    </section>
+
+    <section id="view-cards" class="view-panel" aria-label="Metric Cards">
+      <div class="view-toolbar">
+        <div class="toolbar-left">
+          <h2 class="panel-title">Composable Metric Cards</h2>
+        </div>
+        <div id="cards-toolbar" class="chip-row"></div>
+      </div>
+
+      <div id="cards-grid" class="cards-grid"></div>
+    </section>
+  </main>
+
+  <aside id="inspector-drawer" class="drawer hidden" aria-label="Span Inspector">
+    <div class="drawer-header">
+      <div class="drawer-title-wrap">
+        <span class="section-eyebrow">Span Inspector</span>
+        <h3 id="inspector-title" class="drawer-title">No span selected</h3>
+      </div>
+      <button type="button" id="inspector-close" class="btn btn-icon" aria-label="Close inspector" title="Close (Esc)">×</button>
+    </div>
+
+    <div id="inspector-body" class="drawer-body"></div>
+
+    <div class="drawer-slice">
+      <div class="slice-controls">
+        <button type="button" id="slice-load-btn" class="btn btn-primary">Load Redacted Slice</button>
+        <label class="checkbox-label">
+          <input type="checkbox" id="slice-noredact-chk">
+          <span>No redact</span>
+        </label>
+      </div>
+      <pre id="slice-output" class="slice-output"></pre>
+    </div>
+  </aside>
+
+  <div id="canvas-tooltip" class="tooltip hidden" role="tooltip"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

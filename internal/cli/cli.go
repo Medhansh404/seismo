@@ -19,24 +19,9 @@ import (
 	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
+	"github.com/Medhansh404/seismo/internal/server"
 	"github.com/Medhansh404/seismo/internal/version"
 )
-
-type stubCommand struct {
-	Name    string `json:"command"`
-	Phase   string `json:"phase"`
-	Status  string `json:"status"`
-	Summary string `json:"summary"`
-}
-
-var plannedCommands = map[string]stubCommand{
-	"ui": {
-		Name:    "ui",
-		Phase:   "Phase 4",
-		Status:  "planned",
-		Summary: "Loopback-only (127.0.0.1) embedded Canvas/WebGL trace profiler UI.",
-	},
-}
 
 // Run executes the seismo CLI using os.Stdin and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -83,10 +68,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runSQL(rest, stdout, stderr)
 	case "mcp":
 		return runMCP(rest, stdin, stdout, stderr)
-	}
-
-	if stub, ok := plannedCommands[cmd]; ok {
-		return runStub(stub, rest, stdout, stderr)
+	case "ui":
+		return runUI(rest, stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "seismo: unknown command %q\nRun 'seismo help' for usage.\n", cmd)
@@ -917,6 +900,94 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runUI(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo ui (--file <path> | --backend <name> --trace <id>) [--url <url>] [--addr 127.0.0.1:8787] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m]"
+	fs := flag.NewFlagSet("seismo ui", flag.ContinueOnError)
+	filePath := fs.String("file", "", "Path to local JSONL trace file")
+	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
+	traceID := fs.String("trace", "", "Trace ID (required with --backend)")
+	baseURL := fs.String("url", "", "Backend base URL")
+	project := fs.String("project", "", "Project name (LangSmith)")
+	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
+	database := fs.String("database", "", "Database name (ClickHouse)")
+	table := fs.String("table", "", "Table name (ClickHouse)")
+	addr := fs.String("addr", "127.0.0.1:8787", "Listen address (loopback by default)")
+	authToken := fs.String("auth-token", "", "Bearer/session auth token")
+	behindProxy := fs.Bool("behind-proxy", false, "Acknowledge reverse-proxy auth for non-loopback binds")
+	allowedHost := fs.String("allowed-host", "", "Additional allowed Host header behind reverse proxy")
+	idleThreshold := fs.Duration("idle-threshold", profiler.DefaultConfig().IdleGapThreshold, "Idle gap threshold for episode folding")
+
+	if code, ok := parseFlags("ui", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	hasFile := strings.TrimSpace(*filePath) != ""
+	hasBackend := strings.TrimSpace(*backend) != ""
+	if hasFile == hasBackend {
+		fmt.Fprintf(stderr, "seismo ui: exactly one of --file or --backend is required\n%s\n", usage)
+		return 2
+	}
+	if hasBackend && strings.TrimSpace(*traceID) == "" {
+		fmt.Fprintf(stderr, "seismo ui: --trace is required with --backend\n%s\n", usage)
+		return 2
+	}
+
+	var trace *profiler.Trace
+	var conn ingest.Connector
+	var err error
+	if hasFile {
+		trace, err = profiler.LoadFile(*filePath)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+			return 1
+		}
+	} else {
+		conn, err = buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+			return 2
+		}
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		headers, herr := conn.FetchHeaders(fetchCtx, *traceID)
+		if herr != nil {
+			fmt.Fprintf(stderr, "seismo ui: %v\n", herr)
+			return 1
+		}
+		trace, err = profiler.NewTrace(*traceID, conn.Name(), headers)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+			return 1
+		}
+	}
+
+	srv, err := server.New(server.Config{
+		Addr:          *addr,
+		Trace:         trace,
+		TraceFile:     strings.TrimSpace(*filePath),
+		Connector:     conn,
+		TraceID:       strings.TrimSpace(*traceID),
+		AuthToken:     *authToken,
+		BehindProxy:   *behindProxy,
+		AllowedHost:   *allowedHost,
+		IdleThreshold: *idleThreshold,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Fprintf(stdout, "seismo ui listening at %s\n", srv.LaunchURL())
+	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func buildConnector(backend, baseURL, project, experiment, database, table string) (ingest.Connector, error) {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "langfuse":
@@ -1014,33 +1085,6 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runStub(stub stubCommand, args []string, stdout, stderr io.Writer) int {
-	asJSON := false
-	for _, arg := range args {
-		switch arg {
-		case "--json":
-			asJSON = true
-		case "-h", "--help":
-			fmt.Fprintf(stdout, "Usage: seismo %s [--json]\n\n%s (%s - %s)\n", stub.Name, stub.Summary, stub.Phase, stub.Status)
-			return 0
-		default:
-			fmt.Fprintf(stderr, "seismo %s: unknown flag %q\n", stub.Name, arg)
-			return 2
-		}
-	}
-
-	if asJSON {
-		if err := writeJSON(stdout, stub); err != nil {
-			fmt.Fprintf(stderr, "seismo %s: %v\n", stub.Name, err)
-			return 1
-		}
-		return 0
-	}
-
-	fmt.Fprintf(stdout, "seismo %s: scheduled for %s (%s)\n  %s\n", stub.Name, stub.Phase, stub.Status, stub.Summary)
-	return 0
-}
-
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -1079,15 +1123,13 @@ Profiler & Analytical Commands (10 ADR-0004 verbs, support --json):
   slice      Zoom 3 bounded, default-redacted payload slice for a single span
   sql        Read-only analytical SELECT queries over span header metadata
 
-Ingestion & Agent Protocol Commands:
+Ingestion, Agent Protocol & UI Commands:
   ingest     Read-only external pull connectors (pull) & loopback OTLP receiver (otlp)
   mcp        Zero-port stdio MCP server exposing all 10 progressive-zoom tools
+  ui         Loopback-only embedded Canvas trace profiler UI
 
 Utility Commands:
   version    Print version and build metadata (supports --json)
   help       Show this help message
-
-Roadmap Commands (Phase 4 stub, supports --json):
-  ui         Loopback-only embedded Canvas/WebGL UI (Phase 4)
 `)
 }

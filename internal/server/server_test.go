@@ -1,0 +1,431 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/model"
+	"github.com/Medhansh404/seismo/internal/profiler"
+)
+
+const multidayFixture = "../../testdata/traces/multiday_agent.jsonl"
+
+func testToken() string {
+	return "tok_" + strings.Repeat("a", 24)
+}
+
+func newFixtureServer(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	if cfg.TraceFile == "" && cfg.Trace == nil {
+		cfg.TraceFile = multidayFixture
+	}
+	if cfg.AuthToken == "" && !cfg.BehindProxy {
+		cfg.AuthToken = testToken()
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	return srv
+}
+
+func doReq(srv *Server, method, target, host, origin, token string, body []byte) *httptest.ResponseRecorder {
+	var rBody *bytes.Reader
+	if body != nil {
+		rBody = bytes.NewReader(body)
+	} else {
+		rBody = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, target, rBody)
+	if host != "" {
+		req.Host = host
+	} else {
+		req.Host = "127.0.0.1:8787"
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestNew_NonLoopbackGuardsAndTokenGeneration(t *testing.T) {
+	if _, err := New(Config{Addr: "0.0.0.0:8787"}); err == nil {
+		t.Fatal("expected error binding 0.0.0.0 without auth-token or behind-proxy")
+	}
+
+	tok := testToken()
+	srvAuth, err := New(Config{Addr: "0.0.0.0:8787", AuthToken: tok})
+	if err != nil {
+		t.Fatalf("expected 0.0.0.0 with AuthToken to succeed: %v", err)
+	}
+	if srvAuth.Token() != tok {
+		t.Fatalf("Token() = %q, want %q", srvAuth.Token(), tok)
+	}
+
+	srvProxy, err := New(Config{Addr: "0.0.0.0:8787", BehindProxy: true})
+	if err != nil {
+		t.Fatalf("expected 0.0.0.0 with BehindProxy to succeed: %v", err)
+	}
+	if srvProxy.Token() != "" {
+		t.Fatalf("expected empty token behind proxy, got %q", srvProxy.Token())
+	}
+	if got := srvProxy.LaunchURL(); got != "http://0.0.0.0:8787/" {
+		t.Fatalf("LaunchURL() = %q, want http://0.0.0.0:8787/", got)
+	}
+
+	srvAuto, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New(default) failed: %v", err)
+	}
+	if srvAuto.Addr() != defaultAddr {
+		t.Fatalf("Addr() = %q, want %q", srvAuto.Addr(), defaultAddr)
+	}
+	if len(srvAuto.Token()) != 64 {
+		t.Fatalf("expected 64-char hex auto token, got len=%d", len(srvAuto.Token()))
+	}
+	if !strings.Contains(srvAuto.LaunchURL(), "?token="+srvAuto.Token()) {
+		t.Fatalf("LaunchURL() = %q missing token param", srvAuto.LaunchURL())
+	}
+}
+
+func TestSecurityMiddleware_HostOriginHeadersAndAuth(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok, AllowedHost: "seismo.internal"})
+
+	// DNS rebinding Host rejection.
+	rec := doReq(srv, http.MethodGet, "/api/health", "evil.example.com:8787", "", "", nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("evil host status = %d, want 403", rec.Code)
+	}
+	assertSecurityHeaders(t, rec)
+
+	// AllowedHost passes Host check.
+	rec = doReq(srv, http.MethodGet, "/api/health", "seismo.internal:8787", "", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowed host status = %d, want 200", rec.Code)
+	}
+
+	// Loopback IPv6 host passes.
+	rec = doReq(srv, http.MethodGet, "/api/health", "[::1]:8787", "", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ipv6 loopback host status = %d, want 200", rec.Code)
+	}
+
+	// Foreign Origin rejection on /api/*.
+	rec = doReq(srv, http.MethodGet, "/api/triage", "127.0.0.1:8787", "https://attacker.invalid", tok, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin status = %d, want 403", rec.Code)
+	}
+
+	// Same-host loopback Origin passes.
+	rec = doReq(srv, http.MethodGet, "/api/triage", "localhost:8787", "http://localhost:8787", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback origin status = %d, want 200", rec.Code)
+	}
+
+	// Unauthenticated API request returns 401.
+	rec = doReq(srv, http.MethodGet, "/api/profile", "127.0.0.1:8787", "", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/profile status = %d, want 401", rec.Code)
+	}
+	assertSecurityHeaders(t, rec)
+
+	// X-Seismo-Token header authorizes API requests.
+	req := httptest.NewRequest(http.MethodGet, "/api/errors", nil)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("X-Seismo-Token", tok)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("X-Seismo-Token status = %d, want 200", rec.Code)
+	}
+
+	// Token bootstrap on / sets HttpOnly SameSite=Strict cookie and 302 redirects to /.
+	rec = doReq(srv, http.MethodGet, "/?token="+tok, "127.0.0.1:8787", "", "", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("token bootstrap status = %d, want 302", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("Location = %q, want /", loc)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName || cookies[0].Value != tok {
+		t.Fatalf("unexpected session cookies: %+v", cookies)
+	}
+	if !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" {
+		t.Fatalf("cookie flags mismatch: %+v", cookies[0])
+	}
+
+	// Session cookie authorizes subsequent /api/* calls.
+	req = httptest.NewRequest(http.MethodGet, "/api/triage", nil)
+	req.Host = "127.0.0.1:8787"
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie-authenticated /api/triage status = %d, want 200", rec.Code)
+	}
+
+	// Static root serves embedded UI with security headers.
+	rec = doReq(srv, http.MethodGet, "/", "127.0.0.1:8787", "", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	assertSecurityHeaders(t, rec)
+}
+
+func TestSecurityMiddleware_BehindProxyWithoutToken(t *testing.T) {
+	srv := newFixtureServer(t, Config{BehindProxy: true})
+	rec := doReq(srv, http.MethodGet, "/api/triage", "127.0.0.1:8787", "", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("behind-proxy unauthenticated /api/triage status = %d, want 200", rec.Code)
+	}
+}
+
+func TestAPIEndpoints_MultidayFixture(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok})
+
+	// /api/health
+	rec := doReq(srv, http.MethodGet, "/api/health", "", "", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/health status = %d", rec.Code)
+	}
+	var health map[string]string
+	mustDecode(t, rec.Body.Bytes(), &health)
+	if health["status"] != "ok" {
+		t.Fatalf("health = %+v", health)
+	}
+
+	// /api/triage
+	rec = doReq(srv, http.MethodGet, "/api/triage", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/triage status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var triage triageResponse
+	mustDecode(t, rec.Body.Bytes(), &triage)
+	if triage.Summary.SpanCount == 0 || triage.Compact == "" || triage.Tokens <= 0 {
+		t.Fatalf("unexpected triage response: %+v", triage)
+	}
+
+	// /api/profile
+	rec = doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/profile status = %d", rec.Code)
+	}
+	var prof profiler.ProfileReport
+	mustDecode(t, rec.Body.Bytes(), &prof)
+	if len(prof.Strips) == 0 || len(prof.ByModel) == 0 {
+		t.Fatalf("expected non-empty strips and by_model in profile")
+	}
+
+	// /api/hotspots
+	rec = doReq(srv, http.MethodGet, "/api/hotspots?by=tokens&limit=5", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/hotspots status = %d", rec.Code)
+	}
+	var hotspots []profiler.Hotspot
+	mustDecode(t, rec.Body.Bytes(), &hotspots)
+	if len(hotspots) == 0 || len(hotspots) > 5 {
+		t.Fatalf("unexpected hotspots len=%d", len(hotspots))
+	}
+
+	// /api/errors
+	rec = doReq(srv, http.MethodGet, "/api/errors", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/errors status = %d", rec.Code)
+	}
+	var errGroups []profiler.ErrorGroup
+	mustDecode(t, rec.Body.Bytes(), &errGroups)
+	if len(errGroups) == 0 {
+		t.Fatalf("expected error groups in multiday fixture")
+	}
+
+	// /api/episodes
+	rec = doReq(srv, http.MethodGet, "/api/episodes", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/episodes status = %d", rec.Code)
+	}
+	var episodes []model.Episode
+	mustDecode(t, rec.Body.Bytes(), &episodes)
+	if len(episodes) == 0 {
+		t.Fatalf("expected episodes in multiday fixture")
+	}
+
+	// /api/graph
+	rec = doReq(srv, http.MethodGet, "/api/graph", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/graph status = %d", rec.Code)
+	}
+	var edges []model.StateEdge
+	mustDecode(t, rec.Body.Bytes(), &edges)
+	if len(edges) == 0 {
+		t.Fatalf("expected state graph edges")
+	}
+
+	// /api/flamegraph (full and episode-scoped)
+	rec = doReq(srv, http.MethodGet, "/api/flamegraph", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flamegraph status = %d", rec.Code)
+	}
+	var nodes []profiler.FlameNode
+	mustDecode(t, rec.Body.Bytes(), &nodes)
+	if len(nodes) == 0 {
+		t.Fatalf("expected flamegraph nodes")
+	}
+	rec = doReq(srv, http.MethodGet, "/api/flamegraph?episode_id="+episodes[0].ID, "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/flamegraph?episode_id status = %d", rec.Code)
+	}
+
+	// /api/span
+	rec = doReq(srv, http.MethodGet, "/api/span", "", "", tok, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("/api/span missing id status = %d, want 400", rec.Code)
+	}
+	rec = doReq(srv, http.MethodGet, "/api/span?id=does-not-exist", "", "", tok, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("/api/span unknown id status = %d, want 404", rec.Code)
+	}
+	rec = doReq(srv, http.MethodGet, "/api/span?id=span-002", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/span?id=span-002 status = %d", rec.Code)
+	}
+	var detail profiler.SpanDetail
+	mustDecode(t, rec.Body.Bytes(), &detail)
+	if detail.Header.SpanID != "span-002" {
+		t.Fatalf("detail.Header.SpanID = %q, want span-002", detail.Header.SpanID)
+	}
+
+	// /api/slice fallback when fixture has no raw payload body
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=span-002", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/slice status = %d", rec.Code)
+	}
+	var sl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &sl)
+	if sl.SpanID != "span-002" || !sl.Redacted {
+		t.Fatalf("unexpected slice response: %+v", sl)
+	}
+
+	// /api/sql valid SELECT and read-only DELETE rejection
+	sqlBody := []byte(`{"query":"SELECT span_id, kind FROM spans LIMIT 5","limit":5}`)
+	rec = doReq(srv, http.MethodPost, "/api/sql", "", "", tok, sqlBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/sql SELECT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var qres profiler.QueryResult
+	mustDecode(t, rec.Body.Bytes(), &qres)
+	if qres.RowCount != 5 {
+		t.Fatalf("qres.RowCount = %d, want 5", qres.RowCount)
+	}
+
+	delBody := []byte(`{"query":"DELETE FROM spans"}`)
+	rec = doReq(srv, http.MethodPost, "/api/sql", "", "", tok, delBody)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("/api/sql DELETE status = %d, want 400", rec.Code)
+	}
+}
+
+func TestAPISlice_DefaultRedaction(t *testing.T) {
+	fakeKey := "sk-" + strings.Repeat("x", 28)
+	fakeEmail := "alice" + "@" + "example.com"
+	line := `{"span_id":"span-sec","trace_id":"trace-sec","name":"llm_call","kind":"llm","start_time":"2026-03-01T08:00:00Z","end_time":"2026-03-01T08:00:01Z","status":"ok","input":"key=` + fakeKey + ` email=` + fakeEmail + `","output":"done"}`
+
+	path := filepath.Join(t.TempDir(), "secret_trace.jsonl")
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatalf("write temp trace: %v", err)
+	}
+
+	tok := testToken()
+	srv := newFixtureServer(t, Config{TraceFile: path, AuthToken: tok})
+
+	rec := doReq(srv, http.MethodGet, "/api/slice?id=span-sec", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/slice status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var sl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &sl)
+	if !sl.Redacted || sl.RedactedCount < 2 {
+		t.Fatalf("expected redaction on default slice, got %+v", sl)
+	}
+	if strings.Contains(sl.InputSlice, fakeKey) || strings.Contains(sl.InputSlice, fakeEmail) {
+		t.Fatalf("secret leaked in redacted slice: %q", sl.InputSlice)
+	}
+
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=span-sec&no_redact=true", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/slice no_redact status = %d", rec.Code)
+	}
+	var rawSl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &rawSl)
+	if rawSl.Redacted || !strings.Contains(rawSl.InputSlice, fakeKey) {
+		t.Fatalf("expected unredacted slice when no_redact=true, got %+v", rawSl)
+	}
+}
+
+func TestAPIUpload_SwapsActiveTrace(t *testing.T) {
+	tok := testToken()
+	srv := newFixtureServer(t, Config{AuthToken: tok})
+
+	uploadBody := []byte(`{"span_id":"up-1","trace_id":"trace-uploaded-99","name":"upload_root","kind":"agent","start_time":"2026-03-02T10:00:00Z","end_time":"2026-03-02T10:00:02Z","tokens":{"input":100,"output":50},"cost_usd":0.01,"status":"ok"}` + "\n")
+	rec := doReq(srv, http.MethodPost, "/api/upload", "", "", tok, uploadBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/upload status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var summary model.TraceSummary
+	mustDecode(t, rec.Body.Bytes(), &summary)
+	if summary.TraceID != "trace-uploaded-99" || summary.SpanCount != 1 {
+		t.Fatalf("unexpected upload summary: %+v", summary)
+	}
+
+	rec = doReq(srv, http.MethodGet, "/api/triage", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/triage after upload status = %d", rec.Code)
+	}
+	var triage triageResponse
+	mustDecode(t, rec.Body.Bytes(), &triage)
+	if triage.Summary.TraceID != "trace-uploaded-99" {
+		t.Fatalf("active trace not swapped: got %q", triage.Summary.TraceID)
+	}
+
+	rec = doReq(srv, http.MethodPost, "/api/upload", "", "", tok, []byte("not-valid-json"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid upload status = %d, want 400", rec.Code)
+	}
+}
+
+func assertSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := rec.Header().Get("Content-Security-Policy"); got != "default-src 'self'" {
+		t.Fatalf("CSP = %q, want default-src 'self'", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+}
+
+func mustDecode(t *testing.T, data []byte, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(data, dst); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v (body=%s)", err, string(data))
+	}
+}

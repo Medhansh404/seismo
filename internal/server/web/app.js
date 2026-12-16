@@ -1,0 +1,1303 @@
+import {
+  renderMRIStrip,
+  renderFlamegraph,
+  renderStateGraph,
+  renderMiniChart,
+} from './canvas.js';
+
+const TABS = ['overview', 'graph', 'flamegraph', 'hotspots', 'sql', 'cards'];
+const CURRENCIES = ['time', 'tokens', 'cost'];
+const THEME_KEY = 'seismo.theme';
+const CARDS_KEY = 'seismo.pinnedCards';
+
+const SQL_PRESETS = [
+  {
+    label: 'Top token spans',
+    query: 'SELECT span_id, name, kind, model, total_tokens, cost_usd, duration_ms FROM spans ORDER BY total_tokens DESC LIMIT 20',
+  },
+  {
+    label: 'By kind',
+    query: 'SELECT kind, COUNT(*) AS spans, SUM(total_tokens) AS tokens, SUM(cost_usd) AS cost FROM spans GROUP BY kind ORDER BY tokens DESC',
+  },
+  {
+    label: 'Errors only',
+    query: "SELECT span_id, name, kind, error_signature, duration_ms FROM spans WHERE status = 'error' ORDER BY start_time ASC LIMIT 50",
+  },
+  {
+    label: 'Low cache hit',
+    query: "SELECT span_id, name, model, input_tokens, cached_tokens, cache_hit_ratio FROM spans WHERE kind = 'llm' AND input_tokens > 0 ORDER BY cache_hit_ratio ASC LIMIT 20",
+  },
+];
+
+const CARD_DEFS = [
+  {
+    id: 'model_tokens',
+    title: 'Token Burn by Model',
+    color: '#38BDF8',
+    formatValue: formatTokens,
+    items: (s) => (s.profile?.by_model || []).slice(0, 8).map((r) => ({ label: r.key || '(unknown)', value: tokenTotal(r.tokens) })),
+  },
+  {
+    id: 'kind_cost',
+    title: 'Cost by Kind',
+    color: '#F59E0B',
+    formatValue: formatUSD,
+    items: (s) => (s.profile?.by_kind || []).slice(0, 8).map((r) => ({ label: r.key || '(unknown)', value: r.cost_usd || 0 })),
+  },
+  {
+    id: 'top_nodes',
+    title: 'Top Nodes',
+    color: '#A78BFA',
+    formatValue: formatTokens,
+    items: (s) => (s.profile?.by_node || []).slice(0, 8).map((r) => ({ label: r.key || '(root)', value: tokenTotal(r.tokens) })),
+  },
+  {
+    id: 'cache_eff',
+    title: 'Cache Efficiency',
+    color: '#34D399',
+    formatValue: (v) => `${Number(v || 0).toFixed(1)}%`,
+    items: (s) => (s.profile?.by_model || []).slice(0, 8).map((r) => ({ label: r.key || '(unknown)', value: Math.round((r.cache_hit_ratio || 0) * 1000) / 10 })),
+  },
+  {
+    id: 'error_breakdown',
+    title: 'Error Breakdown',
+    color: '#FB7185',
+    formatValue: (v) => String(Math.round(Number(v || 0))),
+    items: (s) => (s.errors || []).slice(0, 8).map((g) => ({ label: g.signature || 'error', value: g.count || 0 })),
+  },
+  {
+    id: 'critical_path',
+    title: 'Critical Path',
+    color: '#38BDF8',
+    formatValue: formatDurationMs,
+    items: (s) => (s.profile?.critical_path?.steps || []).slice(0, 8).map((st) => ({ label: st.name || st.span_id, value: st.duration_ms || 0 })),
+  },
+];
+
+const state = {
+  activeTab: 'overview',
+  profile: null,
+  hotspots: [],
+  hotspotMetric: 'tokens',
+  errors: [],
+  flameNodes: [],
+  flameMode: 'time',
+  flameModeUserSet: false,
+  flameCtrl: null,
+  activeEpisodeId: null,
+  selectedSpanId: null,
+  selectedEdgeKey: null,
+  pinnedCards: loadPinnedCards(),
+  theme: loadTheme(),
+  bannerTimer: null,
+};
+
+const dom = {};
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function tokenTotal(t) {
+  if (!t) return 0;
+  const input = t.input || ((t.cached_input || 0) + (t.uncached_input || 0));
+  return input + (t.output || 0) + (t.reasoning || 0);
+}
+
+function cacheHitRatio(t) {
+  if (!t || !t.cached_input) return 0;
+  const denom = t.input || ((t.cached_input || 0) + (t.uncached_input || 0));
+  if (denom <= 0) return 0;
+  return Math.min(1, t.cached_input / denom);
+}
+
+function formatDurationNs(ns) {
+  const ms = Number(ns || 0) / 1e6;
+  return formatDurationMs(ms);
+}
+
+function formatDurationMs(ms) {
+  const v = Number(ms || 0);
+  if (v <= 0) return '0ms';
+  if (v < 1000) return `${v < 10 ? v.toFixed(1) : Math.round(v)}ms`;
+  const sec = v / 1000;
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)}s`;
+  const min = sec / 60;
+  if (min < 60) {
+    const m = Math.floor(min);
+    const s = Math.round(sec % 60);
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  const hrs = min / 60;
+  if (hrs < 48) return `${hrs.toFixed(1)}h`;
+  return `${(hrs / 24).toFixed(1)}d`;
+}
+
+function formatTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+function formatUSD(v) {
+  const n = Number(v || 0);
+  if (n === 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(3)}`;
+}
+
+function formatPct(r) {
+  return `${(Number(r || 0) * 100).toFixed(1)}%`;
+}
+
+function loadTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch (_) {}
+  return 'dark';
+}
+
+function applyTheme(theme) {
+  state.theme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  try {
+    localStorage.setItem(THEME_KEY, state.theme);
+  } catch (_) {}
+  if (dom.themeToggle) {
+    dom.themeToggle.textContent = state.theme === 'dark' ? 'Light' : 'Dark';
+    dom.themeToggle.setAttribute('aria-label', `Switch to ${state.theme === 'dark' ? 'light' : 'dark'} theme`);
+  }
+  renderActiveCanvases();
+}
+
+function loadPinnedCards() {
+  const allIds = CARD_DEFS.map((c) => c.id);
+  try {
+    const raw = localStorage.getItem(CARDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter((id) => allIds.includes(id));
+        if (valid.length > 0) return valid;
+      }
+    }
+  } catch (_) {}
+  return allIds;
+}
+
+function savePinnedCards() {
+  try {
+    localStorage.setItem(CARDS_KEY, JSON.stringify(state.pinnedCards));
+  } catch (_) {}
+}
+
+function showBanner(message, isError = false) {
+  if (!dom.statusBanner) return;
+  dom.statusBanner.textContent = message;
+  dom.statusBanner.classList.remove('hidden', 'error', 'success');
+  dom.statusBanner.classList.add(isError ? 'error' : 'success');
+  if (state.bannerTimer) clearTimeout(state.bannerTimer);
+  state.bannerTimer = setTimeout(() => {
+    dom.statusBanner.classList.add('hidden');
+  }, isError ? 6000 : 3000);
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: 'same-origin', ...options });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          detail = parsed.error || parsed.message || text;
+        } catch (_) {
+          detail = text;
+        }
+      }
+    } catch (_) {}
+    if (res.status === 401) {
+      detail = 'Unauthorized session — open the launch URL with ?token=...';
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+async function loadAll() {
+  try {
+    const flamePath = state.activeEpisodeId
+      ? `/api/flamegraph?episode_id=${encodeURIComponent(state.activeEpisodeId)}`
+      : '/api/flamegraph';
+    const [profile, hotspots, errors, flameNodes] = await Promise.all([
+      apiFetch('/api/profile'),
+      apiFetch(`/api/hotspots?by=${encodeURIComponent(state.hotspotMetric)}&limit=15`),
+      apiFetch('/api/errors'),
+      apiFetch(flamePath),
+    ]);
+    state.profile = profile;
+    state.hotspots = Array.isArray(hotspots) ? hotspots : [];
+    state.errors = Array.isArray(errors) ? errors : [];
+    state.flameNodes = Array.isArray(flameNodes) ? flameNodes : [];
+
+    const wall = Number(profile?.summary?.wall_duration || 0);
+    const active = Number(profile?.summary?.active_duration || 0);
+    if (!state.activeEpisodeId && !state.flameModeUserSet && active > 0 && wall > 10 * active) {
+      state.flameMode = 'tokens';
+    }
+
+    renderHeader();
+    renderMRISection();
+    renderOverview();
+    renderGraphView();
+    renderFlameView();
+    renderHotspotsView();
+    renderCardsView();
+  } catch (err) {
+    showBanner(`Failed to load trace: ${err.message}`, true);
+  }
+}
+
+function renderHeader() {
+  const s = state.profile?.summary;
+  if (!s) return;
+
+  if (dom.traceBadge) {
+    dom.traceBadge.replaceChildren(
+      el('span', 'trace-id', s.trace_id || 'unknown-trace'),
+      el('span', 'shape-pill', (s.workflow_shape || 'unknown').replace(/_/g, ' '))
+    );
+  }
+
+  if (dom.kpiBar) {
+    const gaps = s.idle_gaps || [];
+    const totalIdleNs = gaps.reduce((acc, g) => acc + (g.duration || 0), 0);
+    const items = [
+      { label: 'Wall', value: formatDurationNs(s.wall_duration) },
+      { label: 'Active', value: formatDurationNs(s.active_duration) },
+      { label: 'Idle', value: gaps.length > 0 ? `${gaps.length} (${formatDurationNs(totalIdleNs)})` : '0' },
+      { label: 'Tokens', value: formatTokens(tokenTotal(s.tokens)) },
+      { label: 'Cache', value: formatPct(cacheHitRatio(s.tokens)) },
+      { label: 'Cost', value: formatUSD(s.cost_usd) },
+      { label: 'Errors', value: String(s.error_count || 0), isError: (s.error_count || 0) > 0 },
+    ];
+    dom.kpiBar.replaceChildren(
+      ...items.map((item) => {
+        const chip = el('div', item.isError ? 'kpi-item error' : 'kpi-item');
+        chip.append(
+          el('span', 'kpi-label', item.label),
+          el('span', 'kpi-value', item.value)
+        );
+        return chip;
+      })
+    );
+  }
+}
+
+function renderMRISection() {
+  const s = state.profile?.summary;
+  if (!s) return;
+
+  if (dom.mriCanvas) {
+    renderMRIStrip(dom.mriCanvas, state.profile, {
+      activeEpisodeId: state.activeEpisodeId,
+      onSelectBucket: handleMRIBucketSelect,
+      tooltipEl: dom.canvasTooltip,
+    });
+  }
+
+  if (dom.mriGaps) {
+    const gaps = s.idle_gaps || [];
+    if (gaps.length === 0) {
+      dom.mriGaps.replaceChildren(el('span', 'muted-hint', 'No folded idle gaps'));
+    } else {
+      dom.mriGaps.replaceChildren(
+        ...gaps.map((g) => {
+          const label = `⏸ ${formatDurationNs(g.duration)}`;
+          const chip = el('span', 'chip gap-chip', label);
+          chip.title = g.reason ? `${g.reason} (${g.start} -> ${g.end})` : `${g.start} -> ${g.end}`;
+          return chip;
+        })
+      );
+    }
+  }
+
+  if (dom.mriAnomalies) {
+    const anomalies = s.anomalies || [];
+    if (anomalies.length === 0) {
+      dom.mriAnomalies.replaceChildren(el('span', 'muted-hint', 'No anomalies detected'));
+    } else {
+      dom.mriAnomalies.replaceChildren(
+        ...anomalies.map((bm) => {
+          const sev = (bm.severity || 'warn').toLowerCase();
+          const btn = el('button', `chip anomaly-chip severity-${sev}`);
+          btn.type = 'button';
+          const kindText = (bm.kind || 'anomaly').replace(/_/g, ' ');
+          const summaryText = bm.summary || bm.span_id || bm.episode_id || '';
+          btn.title = summaryText ? `${kindText}: ${summaryText}` : kindText;
+          btn.append(
+            el('span', 'anomaly-kind', kindText),
+            el('span', 'anomaly-summary', summaryText)
+          );
+          btn.addEventListener('click', () => handleAnomalyClick(bm));
+          return btn;
+        })
+      );
+    }
+  }
+
+  updateEpisodeFilterPill();
+}
+
+function handleMRIBucketSelect(bucket) {
+  if (!bucket || !state.profile?.summary?.episodes) return;
+  const bStart = Date.parse(bucket.start);
+  const bEnd = Date.parse(bucket.end);
+  const match = state.profile.summary.episodes.find((ep) => {
+    const eStart = Date.parse(ep.start);
+    const eEnd = Date.parse(ep.end);
+    return !Number.isNaN(bStart) && !Number.isNaN(eStart) && eStart <= bEnd && eEnd >= bStart;
+  });
+  if (match) {
+    selectEpisode(match.id === state.activeEpisodeId ? null : match.id);
+  }
+}
+
+async function handleAnomalyClick(bookmark) {
+  if (bookmark.span_id) {
+    openInspector(bookmark.span_id);
+  }
+  if (bookmark.episode_id) {
+    await selectEpisode(bookmark.episode_id);
+  }
+  if (bookmark.episode_id || bookmark.span_id) {
+    setActiveTab('flamegraph');
+  }
+}
+
+function updateEpisodeFilterPill() {
+  if (!dom.episodeFilterPill) return;
+  if (!state.activeEpisodeId) {
+    dom.episodeFilterPill.classList.add('hidden');
+    return;
+  }
+  const ep = (state.profile?.summary?.episodes || []).find((e) => e.id === state.activeEpisodeId);
+  const label = ep ? `${ep.id}${ep.label ? `: ${ep.label}` : ''}` : state.activeEpisodeId;
+  let textNode = dom.episodeFilterPill.querySelector('.filter-pill-label');
+  if (!textNode) {
+    textNode = el('span', 'filter-pill-label');
+    dom.episodeFilterPill.prepend(textNode);
+  }
+  textNode.textContent = `Episode: ${label}`;
+  dom.episodeFilterPill.classList.remove('hidden');
+}
+
+async function selectEpisode(episodeId) {
+  state.activeEpisodeId = episodeId || null;
+  updateEpisodeFilterPill();
+  renderOverview();
+  if (dom.mriCanvas && state.profile) {
+    renderMRIStrip(dom.mriCanvas, state.profile, {
+      activeEpisodeId: state.activeEpisodeId,
+      onSelectBucket: handleMRIBucketSelect,
+      tooltipEl: dom.canvasTooltip,
+    });
+  }
+  try {
+    const url = state.activeEpisodeId
+      ? `/api/flamegraph?episode_id=${encodeURIComponent(state.activeEpisodeId)}`
+      : '/api/flamegraph';
+    const nodes = await apiFetch(url);
+    state.flameNodes = Array.isArray(nodes) ? nodes : [];
+    renderFlameView();
+  } catch (err) {
+    showBanner(`Failed to scope flamegraph: ${err.message}`, true);
+  }
+}
+
+function setActiveTab(tab) {
+  if (!TABS.includes(tab)) return;
+  state.activeTab = tab;
+
+  if (dom.tabNav) {
+    dom.tabNav.querySelectorAll('[data-tab]').forEach((btn) => {
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  }
+
+  TABS.forEach((t) => {
+    const panel = $(`view-${t}`);
+    if (panel) panel.classList.toggle('active', t === tab);
+  });
+
+  requestAnimationFrame(() => renderActiveCanvases());
+}
+
+function renderActiveCanvases() {
+  if (dom.mriCanvas && state.profile) {
+    renderMRIStrip(dom.mriCanvas, state.profile, {
+      activeEpisodeId: state.activeEpisodeId,
+      onSelectBucket: handleMRIBucketSelect,
+      tooltipEl: dom.canvasTooltip,
+    });
+  }
+  if (state.activeTab === 'graph' && dom.graphCanvas && state.profile) {
+    renderStateGraph(dom.graphCanvas, state.profile.state_graph || [], {
+      onSelectEdge: handleSelectEdge,
+      tooltipEl: dom.canvasTooltip,
+    });
+  }
+  if (state.activeTab === 'flamegraph' && dom.flameCanvas) {
+    mountFlamegraph();
+  }
+  if (state.activeTab === 'cards' && state.profile) {
+    renderCardCharts();
+  }
+}
+
+function renderOverview() {
+  const profile = state.profile;
+  if (!profile) return;
+  const episodes = profile.summary?.episodes || [];
+
+  if (dom.episodesGrid) {
+    if (episodes.length === 0) {
+      dom.episodesGrid.replaceChildren(el('div', 'empty-state', 'No active episodes found.'));
+    } else {
+      dom.episodesGrid.replaceChildren(
+        ...episodes.map((ep) => {
+          const isActive = ep.id === state.activeEpisodeId;
+          const card = el('button', isActive ? 'episode-card active' : 'episode-card');
+          card.type = 'button';
+
+          const top = el('div', 'episode-card-top');
+          top.append(
+            el('span', 'episode-id', ep.id),
+            el('span', 'muted-hint', '·'),
+            el('span', 'episode-dur num', formatDurationNs(ep.active_duration))
+          );
+
+          const title = el('div', 'episode-label', ep.label || `Episode ${ep.index + 1}`);
+          const meta = el('div', 'episode-meta');
+          meta.append(
+            el('span', 'num', `${ep.span_count || 0} spans`),
+            el('span', 'muted-hint', '·'),
+            el('span', 'num', `${formatTokens(tokenTotal(ep.tokens))} tok`),
+            el('span', 'muted-hint', '·'),
+            el('span', 'num', formatUSD(ep.cost_usd))
+          );
+          if ((ep.error_count || 0) > 0) {
+            meta.append(
+              el('span', 'muted-hint', '·'),
+              el('span', 'badge tag-error', `${ep.error_count} err`)
+            );
+          }
+
+          card.append(top, title, meta);
+          card.addEventListener('click', async () => {
+            const nextId = ep.id === state.activeEpisodeId ? null : ep.id;
+            await selectEpisode(nextId);
+          });
+          return card;
+        })
+      );
+    }
+  }
+
+  if (dom.criticalPathBar) {
+    const cp = profile.critical_path;
+    const steps = cp?.steps || [];
+    if (steps.length === 0) {
+      dom.criticalPathBar.replaceChildren(el('div', 'empty-state', 'No critical path steps computed.'));
+    } else {
+      const nodes = steps.map((step) => {
+        const btn = el('button', 'cp-step');
+        btn.type = 'button';
+        btn.append(
+          el('span', `tag-${step.kind || 'unknown'}`, step.kind || 'span'),
+          el('span', 'cp-name', step.name || step.span_id),
+          el('span', 'num', `${formatDurationMs(step.duration_ms)} · ${formatTokens(step.tokens)} tok`)
+        );
+        btn.addEventListener('click', () => openInspector(step.span_id));
+        return btn;
+      });
+      dom.criticalPathBar.replaceChildren(...nodes);
+    }
+  }
+
+  if (dom.breakdownsContainer) {
+    const sections = [
+      { title: 'By Model', rows: profile.by_model || [] },
+      { title: 'By Kind', rows: profile.by_kind || [] },
+      { title: 'By Node', rows: profile.by_node || [] },
+    ];
+    dom.breakdownsContainer.replaceChildren(
+      ...sections.map((sec) => buildBreakdownSection(sec.title, sec.rows))
+    );
+  }
+}
+
+function buildBreakdownSection(title, rows) {
+  const wrap = el('div', 'breakdown-card');
+  wrap.append(el('h3', 'section-title', title));
+  if (rows.length === 0) {
+    wrap.append(el('div', 'empty-state', 'No data'));
+    return wrap;
+  }
+  const table = el('table', 'data-table');
+  const thead = el('thead');
+  const hr = el('tr');
+  ['Key', 'Spans', 'Tokens', 'Cache', 'Cost', 'P95', 'Err'].forEach((h) => hr.append(el('th', '', h)));
+  thead.append(hr);
+
+  const tbody = el('tbody');
+  rows.forEach((r) => {
+    const tr = el('tr');
+    tr.append(
+      el('td', 'cell-primary', r.key || '(none)'),
+      el('td', 'num', String(r.span_count || 0)),
+      el('td', 'num', formatTokens(tokenTotal(r.tokens))),
+      el('td', 'num', formatPct(r.cache_hit_ratio)),
+      el('td', 'num', formatUSD(r.cost_usd)),
+      el('td', 'num', formatDurationMs(r.p95_duration_ms)),
+      el('td', (r.error_count || 0) > 0 ? 'num text-error' : 'num', String(r.error_count || 0))
+    );
+    tbody.append(tr);
+  });
+
+  table.append(thead, tbody);
+  wrap.append(table);
+  return wrap;
+}
+
+function renderGraphView() {
+  const edges = state.profile?.state_graph || [];
+  if (dom.graphStats) {
+    const nodes = new Set();
+    let totalTransitions = 0;
+    let selfLoops = 0;
+    let errEdges = 0;
+    edges.forEach((e) => {
+      nodes.add(e.from);
+      nodes.add(e.to);
+      totalTransitions += e.count || 0;
+      if (e.from === e.to) selfLoops += 1;
+      if ((e.error_count || 0) > 0) errEdges += 1;
+    });
+    dom.graphStats.replaceChildren(
+      el('span', 'stat-pill', `${nodes.size} nodes`),
+      el('span', 'muted-hint', '·'),
+      el('span', 'stat-pill', `${edges.length} edges`),
+      el('span', 'muted-hint', '·'),
+      el('span', 'stat-pill', `${totalTransitions} transitions`),
+      el('span', 'muted-hint', '·'),
+      el('span', selfLoops > 0 ? 'stat-pill stat-warn' : 'stat-pill', `${selfLoops} self-loops`),
+      el('span', 'muted-hint', '·'),
+      el('span', errEdges > 0 ? 'stat-pill tag-error' : 'stat-pill', `${errEdges} error edges`)
+    );
+  }
+
+  if (state.activeTab === 'graph' && dom.graphCanvas) {
+    renderStateGraph(dom.graphCanvas, edges, {
+      onSelectEdge: handleSelectEdge,
+      tooltipEl: dom.canvasTooltip,
+    });
+  }
+
+  if (dom.graphEdgesTable) {
+    if (edges.length === 0) {
+      dom.graphEdgesTable.replaceChildren(el('div', 'empty-state', 'No state-transition edges found.'));
+      return;
+    }
+    const table = el('table', 'data-table');
+    const thead = el('thead');
+    const hr = el('tr');
+    ['From', 'To', 'Count', 'Tokens', 'Cost', 'P95', 'Errors'].forEach((h) => hr.append(el('th', '', h)));
+    thead.append(hr);
+
+    const tbody = el('tbody');
+    edges.forEach((e) => {
+      const key = `${e.from}->${e.to}`;
+      const isLoop = e.from === e.to;
+      const tr = el('tr', state.selectedEdgeKey === key ? 'selected-row' : '');
+      tr.dataset.edgeKey = key;
+      const toCell = el('td', 'cell-primary', e.to);
+      if (isLoop) {
+        toCell.append(el('span', 'badge badge-warn', 'loop'));
+      }
+      tr.append(
+        el('td', 'cell-primary', e.from),
+        toCell,
+        el('td', 'num', String(e.count || 0)),
+        el('td', 'num', formatTokens(e.total_tokens)),
+        el('td', 'num', formatUSD(e.total_cost_usd)),
+        el('td', 'num', formatDurationMs(e.p95_duration_ms)),
+        el('td', (e.error_count || 0) > 0 ? 'num text-error' : 'num', String(e.error_count || 0))
+      );
+      tr.addEventListener('click', () => handleSelectEdge(e));
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    dom.graphEdgesTable.replaceChildren(table);
+  }
+}
+
+function handleSelectEdge(edge) {
+  if (!edge) return;
+  const key = `${edge.from}->${edge.to}`;
+  state.selectedEdgeKey = key;
+  if (dom.graphEdgesTable) {
+    dom.graphEdgesTable.querySelectorAll('tr[data-edge-key]').forEach((row) => {
+      const match = row.dataset.edgeKey === key;
+      row.classList.toggle('selected-row', match);
+      if (match) row.scrollIntoView({ block: 'nearest' });
+    });
+  }
+}
+
+function renderFlameView() {
+  if (dom.flameScopeLabel) {
+    const scope = state.activeEpisodeId ? `Episode ${state.activeEpisodeId}` : 'All Episodes';
+    dom.flameScopeLabel.textContent = `${scope} (${state.flameNodes.length} spans)`;
+  }
+  updateCurrencyButtons();
+  if (state.activeTab === 'flamegraph') {
+    mountFlamegraph();
+  }
+}
+
+function mountFlamegraph() {
+  if (!dom.flameCanvas) return;
+  if (state.flameCtrl && typeof state.flameCtrl.destroy === 'function') {
+    state.flameCtrl.destroy();
+    state.flameCtrl = null;
+  }
+  state.flameCtrl = renderFlamegraph(dom.flameCanvas, state.flameNodes, {
+    mode: state.flameMode,
+    selectedSpanId: state.selectedSpanId,
+    onSelectSpan: (spanId) => openInspector(spanId),
+    tooltipEl: dom.canvasTooltip,
+  });
+}
+
+function setFlameMode(mode, userInitiated = true) {
+  if (!CURRENCIES.includes(mode)) return;
+  if (userInitiated) state.flameModeUserSet = true;
+  state.flameMode = mode;
+  updateCurrencyButtons();
+  if (state.flameCtrl && typeof state.flameCtrl.setMode === 'function') {
+    state.flameCtrl.setMode(mode);
+  }
+}
+
+function updateCurrencyButtons() {
+  document.querySelectorAll('[data-currency]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.currency === state.flameMode);
+  });
+}
+
+async function selectHotspotMetric(metric) {
+  state.hotspotMetric = metric;
+  document.querySelectorAll('[data-metric]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.metric === metric);
+  });
+  try {
+    const items = await apiFetch(`/api/hotspots?by=${encodeURIComponent(metric)}&limit=15`);
+    state.hotspots = Array.isArray(items) ? items : [];
+    renderHotspotsView();
+  } catch (err) {
+    showBanner(`Failed to load hotspots: ${err.message}`, true);
+  }
+}
+
+function renderHotspotsView() {
+  document.querySelectorAll('[data-metric]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.metric === state.hotspotMetric);
+  });
+
+  if (dom.hotspotsTable) {
+    if (state.hotspots.length === 0) {
+      dom.hotspotsTable.replaceChildren(el('div', 'empty-state', 'No hotspots found for this metric.'));
+    } else {
+      const m = state.hotspotMetric;
+      const metricLabels = {
+        tokens: 'Tokens',
+        cost: 'Cost',
+        duration: 'Duration',
+        p95: 'P95',
+        cache_misses: 'Cache Misses',
+        errors: 'Errors',
+      };
+      const cols = [
+        { label: 'Key', cell: (h) => el('td', 'cell-primary', h.key || h.span_id || '(unknown)') },
+        { label: 'Kind', cell: (h) => el('td', `tag-${h.kind || 'unknown'}`, h.kind || '-') },
+        { label: metricLabels[m] || m.toUpperCase(), cls: 'num', cell: (h) => el('td', m === 'errors' && (h.value || 0) > 0 ? 'num tag-error' : 'num', formatHotspotValue(m, h.value)) },
+        { label: 'Count', cls: 'num', cell: (h) => el('td', 'num', String(h.count || 0)) },
+      ];
+      if (m !== 'tokens') cols.push({ label: 'Tokens', cls: 'num', cell: (h) => el('td', 'num', formatTokens(h.tokens)) });
+      if (m !== 'cost') cols.push({ label: 'Cost', cls: 'num', cell: (h) => el('td', 'num', formatUSD(h.cost_usd)) });
+      if (m !== 'duration') cols.push({ label: 'Dur', cls: 'num', cell: (h) => el('td', 'num', formatDurationMs(h.duration_ms)) });
+      if (m !== 'errors') cols.push({ label: 'Err', cls: 'num', cell: (h) => el('td', (h.error_count || 0) > 0 ? 'num tag-error' : 'num', String(h.error_count || 0)) });
+
+      const table = el('table', 'data-table');
+      const thead = el('thead');
+      const hr = el('tr');
+      cols.forEach((c) => hr.append(el('th', c.cls || '', c.label)));
+      thead.append(hr);
+
+      const tbody = el('tbody');
+      state.hotspots.forEach((h) => {
+        const tr = el('tr', h.span_id ? 'clickable' : '');
+        if (h.span_id) tr.dataset.spanId = h.span_id;
+        cols.forEach((c) => tr.append(c.cell(h)));
+        if (h.span_id) {
+          tr.title = `Inspect span ${h.span_id}`;
+          tr.addEventListener('click', () => openInspector(h.span_id));
+        }
+        tbody.append(tr);
+      });
+      table.append(thead, tbody);
+      dom.hotspotsTable.replaceChildren(table);
+    }
+  }
+
+  if (dom.errorsList) {
+    if (state.errors.length === 0) {
+      dom.errorsList.replaceChildren(el('div', 'empty-state', 'No error groups in this trace.'));
+    } else {
+      dom.errorsList.replaceChildren(
+        ...state.errors.map((g) => {
+          const card = el('button', 'error-card');
+          card.type = 'button';
+          const top = el('div', 'error-card-top');
+          top.append(el('span', 'error-sig', g.signature || 'unknown_error'));
+          const badges = el('div', 'error-badges');
+          if (g.is_root_cause) badges.append(el('span', 'badge tag-error', 'ROOT CAUSE'));
+          badges.append(el('span', 'badge', `×${g.count || 0}`));
+          top.append(badges);
+
+          const meta = el('div', 'error-meta');
+          meta.append(
+            el('span', '', `First: ${g.first_span_id || '-'}`),
+            el('span', 'muted-hint', '·'),
+            el('span', '', `Episode: ${g.episode_id || '-'}`),
+            el('span', 'muted-hint', '·'),
+            el('span', '', `Nodes: ${(g.affected_nodes || []).join(', ') || '-'}`)
+          );
+          card.append(top, meta);
+          if (g.first_span_id) {
+            card.addEventListener('click', () => openInspector(g.first_span_id));
+          }
+          return card;
+        })
+      );
+    }
+  }
+}
+
+function formatHotspotValue(metric, val) {
+  if (metric === 'cost') return formatUSD(val);
+  if (metric === 'duration' || metric === 'p95') return formatDurationMs(val);
+  if (metric === 'tokens' || metric === 'cache_misses') return formatTokens(val);
+  return String(Math.round(Number(val || 0)));
+}
+
+function renderSQLPresets() {
+  if (!dom.sqlPresets) return;
+  dom.sqlPresets.replaceChildren(
+    ...SQL_PRESETS.map((preset) => {
+      const btn = el('button', 'chip preset-chip', preset.label);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        if (dom.sqlInput) dom.sqlInput.value = preset.query;
+        runSQLQuery();
+      });
+      return btn;
+    })
+  );
+  if (dom.sqlInput && !dom.sqlInput.value.trim()) {
+    dom.sqlInput.value = SQL_PRESETS[0].query;
+  }
+}
+
+function setSQLResultsVisible(visible) {
+  if (!dom.sqlResults) return;
+  const host = dom.sqlResults.closest('.panel-block') || dom.sqlResults;
+  host.classList.toggle('hidden', !visible);
+}
+
+async function runSQLQuery() {
+  if (!dom.sqlInput) return;
+  const query = dom.sqlInput.value.trim();
+  if (!query) {
+    if (dom.sqlStatus) dom.sqlStatus.textContent = 'Enter a read-only SELECT query.';
+    return;
+  }
+  const t0 = performance.now();
+  if (dom.sqlStatus) dom.sqlStatus.textContent = 'Running query...';
+  setSQLResultsVisible(true);
+  try {
+    const res = await apiFetch('/api/sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, limit: 100 }),
+    });
+    const elapsed = (performance.now() - t0).toFixed(1);
+    const trunc = res.truncated ? ' (truncated)' : '';
+    if (dom.sqlStatus) {
+      dom.sqlStatus.textContent = `${res.row_count || 0} rows${trunc} in ${elapsed}ms`;
+    }
+    renderSQLResults(res);
+  } catch (err) {
+    if (dom.sqlStatus) dom.sqlStatus.textContent = `Error: ${err.message}`;
+    if (dom.sqlResults) dom.sqlResults.replaceChildren(el('div', 'empty-state tag-error', err.message));
+  }
+}
+
+function renderSQLResults(res) {
+  if (!dom.sqlResults) return;
+  const cols = res?.columns || [];
+  const rows = res?.rows || [];
+  if (cols.length === 0 || rows.length === 0) {
+    dom.sqlResults.replaceChildren(el('div', 'empty-state', 'Query returned 0 rows.'));
+    return;
+  }
+
+  const spanIdIdx = cols.findIndex((c) => c.toLowerCase() === 'span_id');
+  const table = el('table', 'data-table');
+  const thead = el('thead');
+  const hr = el('tr');
+  cols.forEach((c) => hr.append(el('th', '', c)));
+  thead.append(hr);
+
+  const tbody = el('tbody');
+  rows.forEach((row) => {
+    const spanId = spanIdIdx >= 0 ? row[spanIdIdx] : null;
+    const tr = el('tr', spanId ? 'clickable' : '');
+    if (spanId) tr.dataset.spanId = String(spanId);
+    row.forEach((cell) => {
+      const isNum = typeof cell === 'number';
+      tr.append(el('td', isNum ? 'num' : '', cell === null || cell === undefined ? '' : String(cell)));
+    });
+    if (spanId) {
+      tr.title = `Inspect span ${spanId}`;
+      tr.addEventListener('click', () => openInspector(String(spanId)));
+    }
+    tbody.append(tr);
+  });
+
+  table.append(thead, tbody);
+  dom.sqlResults.replaceChildren(table);
+}
+
+function renderCardsView() {
+  if (dom.cardsToolbar) {
+    dom.cardsToolbar.replaceChildren(
+      ...CARD_DEFS.map((def) => {
+        const pinned = state.pinnedCards.includes(def.id);
+        const btn = el('button', pinned ? 'chip card-toggle active' : 'chip card-toggle', def.title);
+        btn.type = 'button';
+        btn.addEventListener('click', () => toggleCard(def.id));
+        return btn;
+      })
+    );
+  }
+
+  if (dom.cardsGrid) {
+    const activeDefs = CARD_DEFS.filter((d) => state.pinnedCards.includes(d.id));
+    if (activeDefs.length === 0) {
+      dom.cardsGrid.replaceChildren(el('div', 'empty-state', 'Select at least one metric card above.'));
+      return;
+    }
+    dom.cardsGrid.replaceChildren(
+      ...activeDefs.map((def) => {
+        const card = el('div', 'metric-card');
+        card.dataset.cardId = def.id;
+        const header = el('div', 'card-header metric-card-header');
+        header.append(el('h3', 'metric-card-title', def.title));
+        const unpin = el('button', 'card-dismiss icon-btn', '×');
+        unpin.type = 'button';
+        unpin.title = `Hide ${def.title}`;
+        unpin.setAttribute('aria-label', `Hide ${def.title}`);
+        unpin.addEventListener('click', () => toggleCard(def.id));
+        header.append(unpin);
+
+        const canvas = el('canvas', 'mini-chart-canvas');
+        canvas.dataset.cardId = def.id;
+        card.append(header, canvas);
+        return card;
+      })
+    );
+    if (state.activeTab === 'cards') {
+      requestAnimationFrame(() => renderCardCharts());
+    }
+  }
+}
+
+function renderCardCharts() {
+  if (!dom.cardsGrid || !state.profile) return;
+  dom.cardsGrid.querySelectorAll('canvas[data-card-id]').forEach((canvas) => {
+    const def = CARD_DEFS.find((d) => d.id === canvas.dataset.cardId);
+    if (!def) return;
+    renderMiniChart(canvas, def.items(state), {
+      color: def.color,
+      formatValue: def.formatValue,
+    });
+  });
+}
+
+function toggleCard(cardId) {
+  if (state.pinnedCards.includes(cardId)) {
+    state.pinnedCards = state.pinnedCards.filter((id) => id !== cardId);
+  } else {
+    state.pinnedCards = [...state.pinnedCards, cardId];
+  }
+  savePinnedCards();
+  renderCardsView();
+}
+
+async function openInspector(spanId) {
+  if (!spanId || !dom.inspectorDrawer) return;
+  state.selectedSpanId = spanId;
+  dom.inspectorDrawer.classList.remove('hidden');
+  if (dom.inspectorTitle) dom.inspectorTitle.textContent = `Span ${spanId}`;
+  if (dom.inspectorBody) dom.inspectorBody.replaceChildren(el('div', 'muted-hint', 'Loading span details...'));
+  if (dom.sliceOutput) dom.sliceOutput.textContent = '';
+  if (dom.sliceLoadBtn) dom.sliceLoadBtn.disabled = false;
+
+  if (state.activeTab === 'flamegraph') {
+    mountFlamegraph();
+  }
+
+  try {
+    const detail = await apiFetch(`/api/span?id=${encodeURIComponent(spanId)}`);
+    renderInspectorDetail(detail);
+  } catch (err) {
+    if (dom.inspectorBody) {
+      dom.inspectorBody.replaceChildren(el('div', 'empty-state text-error', `Failed to load span: ${err.message}`));
+    }
+  }
+}
+
+function renderInspectorDetail(detail) {
+  const h = detail?.header;
+  if (!h || !dom.inspectorBody) return;
+  if (dom.inspectorTitle) {
+    dom.inspectorTitle.textContent = `${h.name || h.span_id} (${h.span_id})`;
+  }
+
+  const frag = document.createDocumentFragment();
+  const kv = el('dl', 'inspector-kv');
+  const rows = [
+    ['Span ID', h.span_id],
+    ['Kind', h.kind || 'unknown'],
+    ['Status', h.status || 'unset'],
+    ['Episode', detail.episode_id || '-'],
+    ['Model', h.model ? `${h.model}${h.provider ? ` (${h.provider})` : ''}` : '-'],
+    ['Duration', `${formatDurationMs(detail.duration_ms)} (self ${formatDurationMs(detail.self_duration_ms)})`],
+    ['TTFT', h.ttft_ms ? formatDurationMs(h.ttft_ms) : '-'],
+    ['Tokens', `${formatTokens(tokenTotal(h.tokens))} (in=${formatTokens(h.tokens?.input)} out=${formatTokens(h.tokens?.output)} cache=${formatPct(cacheHitRatio(h.tokens))})`],
+    ['Cost', formatUSD(h.cost_usd)],
+    ['Workflow Node', h.workflow_node || '-'],
+  ];
+  if (h.error_signature) {
+    rows.push(['Error', h.error_signature]);
+  }
+  rows.forEach(([k, v]) => {
+    kv.append(el('dt', '', k), el('dd', k === 'Error' ? 'text-error' : '', v));
+  });
+  frag.append(kv);
+
+  if (h.parent_span_id) {
+    const parentRow = el('div', 'inspector-section');
+    parentRow.append(el('h4', '', 'Parent Span'));
+    const btn = el('button', 'link-btn', `${detail.parent_name || h.parent_span_id} (${h.parent_span_id})`);
+    btn.type = 'button';
+    btn.addEventListener('click', () => openInspector(h.parent_span_id));
+    parentRow.append(btn);
+    frag.append(parentRow);
+  }
+
+  const children = detail.children || [];
+  if (children.length > 0) {
+    const sec = el('div', 'inspector-section');
+    sec.append(el('h4', '', `Children (${children.length})`));
+    const list = el('div', 'inspector-children');
+    children.forEach((ch) => {
+      const btn = el('button', 'child-span-btn');
+      btn.type = 'button';
+      btn.append(
+        el('span', `kind-tag kind-${ch.kind || 'unknown'}`, ch.kind || 'span'),
+        el('span', 'child-name', ch.name || ch.span_id),
+        el('span', 'child-meta', `${formatDurationMs(ch.duration_ms)} · ${formatTokens(ch.tokens)} tok`)
+      );
+      btn.addEventListener('click', () => openInspector(ch.span_id));
+      list.append(btn);
+    });
+    sec.append(list);
+    frag.append(sec);
+  }
+
+  const attrs = h.attributes || {};
+  const attrKeys = Object.keys(attrs).sort();
+  if (attrKeys.length > 0) {
+    const sec = el('div', 'inspector-section');
+    sec.append(el('h4', '', 'Attributes'));
+    const adl = el('dl', 'inspector-kv inspector-attrs');
+    attrKeys.forEach((k) => {
+      adl.append(el('dt', '', k), el('dd', '', attrs[k]));
+    });
+    sec.append(adl);
+    frag.append(sec);
+  }
+
+  dom.inspectorBody.replaceChildren(frag);
+}
+
+async function loadSpanSlice() {
+  if (!state.selectedSpanId || !dom.sliceOutput) return;
+  const noRedact = Boolean(dom.sliceNoRedactChk?.checked);
+  if (dom.sliceLoadBtn) dom.sliceLoadBtn.disabled = true;
+  dom.sliceOutput.textContent = 'Fetching bounded Zoom 3 slice...';
+
+  try {
+    const url = `/api/slice?id=${encodeURIComponent(state.selectedSpanId)}&max_bytes=4096&max_lines=80&no_redact=${noRedact}`;
+    const slice = await apiFetch(url);
+    renderSliceOutput(slice);
+  } catch (err) {
+    dom.sliceOutput.textContent = `Slice failed: ${err.message}`;
+  } finally {
+    if (dom.sliceLoadBtn) dom.sliceLoadBtn.disabled = false;
+  }
+}
+
+function renderSliceOutput(slice) {
+  if (!dom.sliceOutput) return;
+  const header = [
+    `status: ${slice.redacted ? `redacted (${slice.redacted_count || 0} replacements)` : 'UNREDACTED'}`,
+    `input: ${slice.input_total_bytes || 0}B${slice.input_truncated ? ' (truncated)' : ''}`,
+    `output: ${slice.output_total_bytes || 0}B${slice.output_truncated ? ' (truncated)' : ''}`,
+  ].join(' | ');
+
+  const parts = [header];
+  if (!slice.input_slice && !slice.output_slice) {
+    parts.push('\nNo raw payload stored for this span.');
+  } else {
+    if (slice.input_slice) {
+      parts.push(`\n--- INPUT ---\n${slice.input_slice}`);
+    }
+    if (slice.output_slice) {
+      parts.push(`\n--- OUTPUT ---\n${slice.output_slice}`);
+    }
+  }
+  dom.sliceOutput.textContent = parts.join('\n');
+}
+
+function closeInspector() {
+  state.selectedSpanId = null;
+  if (dom.inspectorDrawer) dom.inspectorDrawer.classList.add('hidden');
+}
+
+async function uploadTraceFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const summary = await apiFetch('/api/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-ndjson' },
+      body: text,
+    });
+    state.activeEpisodeId = null;
+    state.flameMode = 'time';
+    state.flameModeUserSet = false;
+    closeInspector();
+    await loadAll();
+    showBanner(`Loaded ${file.name} (${summary.span_count || 0} spans)`);
+  } catch (err) {
+    showBanner(`Upload failed: ${err.message}`, true);
+  }
+}
+
+function isTypingTarget(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function bindEvents() {
+  if (dom.tabNav) {
+    dom.tabNav.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-tab]');
+      if (btn) setActiveTab(btn.dataset.tab);
+    });
+  }
+
+  document.querySelectorAll('[data-currency]').forEach((btn) => {
+    btn.addEventListener('click', () => setFlameMode(btn.dataset.currency));
+  });
+
+  if (dom.flameResetBtn) {
+    dom.flameResetBtn.addEventListener('click', () => {
+      if (state.flameCtrl && typeof state.flameCtrl.resetZoom === 'function') {
+        state.flameCtrl.resetZoom();
+      }
+    });
+  }
+
+  document.querySelectorAll('[data-metric]').forEach((btn) => {
+    btn.addEventListener('click', () => selectHotspotMetric(btn.dataset.metric));
+  });
+
+  if (dom.clearEpisodeBtn) {
+    dom.clearEpisodeBtn.addEventListener('click', () => selectEpisode(null));
+  }
+
+  if (dom.sqlRunBtn) {
+    dom.sqlRunBtn.addEventListener('click', () => runSQLQuery());
+  }
+
+  if (dom.sqlInput) {
+    dom.sqlInput.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        runSQLQuery();
+      }
+    });
+  }
+
+  if (dom.inspectorClose) {
+    dom.inspectorClose.addEventListener('click', () => closeInspector());
+  }
+
+  if (dom.sliceLoadBtn) {
+    dom.sliceLoadBtn.addEventListener('click', () => loadSpanSlice());
+  }
+
+  if (dom.themeToggle) {
+    dom.themeToggle.addEventListener('click', () => {
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  if (dom.uploadBtn && dom.uploadInput) {
+    dom.uploadBtn.addEventListener('click', () => dom.uploadInput.click());
+    dom.uploadInput.addEventListener('change', () => {
+      const file = dom.uploadInput.files?.[0];
+      if (file) uploadTraceFile(file);
+      dom.uploadInput.value = '';
+    });
+  }
+
+  document.body.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    document.body.classList.add('drag-over');
+  });
+  document.body.addEventListener('dragleave', (e) => {
+    if (e.target === document.body) {
+      document.body.classList.remove('drag-over');
+    }
+  });
+  document.body.addEventListener('drop', (e) => {
+    e.preventDefault();
+    document.body.classList.remove('drag-over');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadTraceFile(file);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeInspector();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) {
+      return;
+    }
+    if (e.key >= '1' && e.key <= '6') {
+      const idx = Number(e.key) - 1;
+      if (TABS[idx]) setActiveTab(TABS[idx]);
+      return;
+    }
+    if (e.key === 't' || e.key === 'T') {
+      const nextIdx = (CURRENCIES.indexOf(state.flameMode) + 1) % CURRENCIES.length;
+      setFlameMode(CURRENCIES[nextIdx]);
+    }
+  });
+
+  let resizeFrame = null;
+  window.addEventListener('resize', () => {
+    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      renderActiveCanvases();
+    });
+  });
+}
+
+function cacheDom() {
+  dom.traceBadge = $('trace-badge');
+  dom.kpiBar = $('kpi-bar');
+  dom.uploadBtn = $('upload-btn');
+  dom.uploadInput = $('upload-input');
+  dom.themeToggle = $('theme-toggle');
+  dom.mriCanvas = $('mri-canvas');
+  dom.mriGaps = $('mri-gaps');
+  dom.mriAnomalies = $('mri-anomalies');
+  dom.episodeFilterPill = $('episode-filter-pill');
+  dom.clearEpisodeBtn = $('clear-episode-btn');
+  dom.tabNav = $('tab-nav');
+  dom.episodesGrid = $('episodes-grid');
+  dom.criticalPathBar = $('critical-path-bar');
+  dom.breakdownsContainer = $('breakdowns-container');
+  dom.graphStats = $('graph-stats');
+  dom.graphCanvas = $('graph-canvas');
+  dom.graphEdgesTable = $('graph-edges-table');
+  dom.flameResetBtn = $('flame-reset-btn');
+  dom.flameScopeLabel = $('flame-scope-label');
+  dom.flameCanvas = $('flame-canvas');
+  dom.hotspotsTable = $('hotspots-table');
+  dom.errorsList = $('errors-list');
+  dom.sqlPresets = $('sql-presets');
+  dom.sqlInput = $('sql-input');
+  dom.sqlRunBtn = $('sql-run-btn');
+  dom.sqlStatus = $('sql-status');
+  dom.sqlResults = $('sql-results');
+  dom.cardsToolbar = $('cards-toolbar');
+  dom.cardsGrid = $('cards-grid');
+  dom.inspectorDrawer = $('inspector-drawer');
+  dom.inspectorTitle = $('inspector-title');
+  dom.inspectorClose = $('inspector-close');
+  dom.inspectorBody = $('inspector-body');
+  dom.sliceLoadBtn = $('slice-load-btn');
+  dom.sliceNoRedactChk = $('slice-noredact-chk');
+  dom.sliceOutput = $('slice-output');
+  dom.canvasTooltip = $('canvas-tooltip');
+  dom.statusBanner = $('status-banner');
+}
+
+function init() {
+  cacheDom();
+  applyTheme(state.theme);
+  renderSQLPresets();
+  setSQLResultsVisible(false);
+  bindEvents();
+  setActiveTab('overview');
+  loadAll();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

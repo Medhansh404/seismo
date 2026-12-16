@@ -1,0 +1,652 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/model"
+	"github.com/Medhansh404/seismo/internal/profiler"
+)
+
+const (
+	defaultAddr          = "127.0.0.1:8787"
+	sessionCookieName    = "seismo_session"
+	defaultHotspotLimit  = 15
+	defaultSliceMaxBytes = 4096
+	defaultSliceMaxLines = 80
+	maxUploadBytes       = 25 << 20
+	maxSQLBodyBytes      = 1 << 20
+)
+
+// Config configures the loopback-guarded HTTP UI server and JSON API.
+type Config struct {
+	Addr          string
+	Trace         *profiler.Trace
+	TraceFile     string
+	Connector     ingest.Connector
+	TraceID       string
+	AuthToken     string
+	BehindProxy   bool
+	AllowedHost   string
+	IdleThreshold time.Duration
+}
+
+// Server serves the embedded web UI and read-only profiling API.
+type Server struct {
+	addr          string
+	token         string
+	behindProxy   bool
+	allowedHost   string
+	idleThreshold time.Duration
+
+	mu        sync.RWMutex
+	trace     *profiler.Trace
+	traceFile string
+	connector ingest.Connector
+	traceID   string
+
+	handler http.Handler
+}
+
+type triageResponse struct {
+	Summary model.TraceSummary `json:"summary"`
+	Compact string             `json:"compact"`
+	Tokens  int                `json:"tokens"`
+}
+
+type sqlRequest struct {
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+}
+
+// New validates security settings, loads any configured trace, and constructs a Server.
+func New(cfg Config) (*Server, error) {
+	addr := strings.TrimSpace(cfg.Addr)
+	if addr == "" {
+		addr = defaultAddr
+	}
+
+	token := strings.TrimSpace(cfg.AuthToken)
+	if !ingest.IsLoopbackAddr(addr) && token == "" && !cfg.BehindProxy {
+		return nil, fmt.Errorf("refusing to bind non-loopback address %q without --auth-token or --behind-proxy", addr)
+	}
+	if token == "" && !cfg.BehindProxy {
+		gen, err := generateToken()
+		if err != nil {
+			return nil, fmt.Errorf("generate session token: %w", err)
+		}
+		token = gen
+	}
+
+	tr := cfg.Trace
+	traceFile := strings.TrimSpace(cfg.TraceFile)
+	traceID := strings.TrimSpace(cfg.TraceID)
+	if tr == nil && traceFile != "" {
+		loaded, err := profiler.LoadFile(traceFile)
+		if err != nil {
+			return nil, fmt.Errorf("load trace file: %w", err)
+		}
+		tr = loaded
+	} else if tr == nil && cfg.Connector != nil && traceID != "" {
+		headers, err := cfg.Connector.FetchHeaders(context.Background(), traceID)
+		if err != nil {
+			return nil, fmt.Errorf("fetch trace headers: %w", err)
+		}
+		loaded, err := profiler.NewTrace(traceID, cfg.Connector.Name(), headers)
+		if err != nil {
+			return nil, fmt.Errorf("build trace: %w", err)
+		}
+		tr = loaded
+	}
+
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		return nil, fmt.Errorf("load embedded web assets: %w", err)
+	}
+
+	s := &Server{
+		addr:          addr,
+		token:         token,
+		behindProxy:   cfg.BehindProxy,
+		allowedHost:   strings.TrimSpace(cfg.AllowedHost),
+		idleThreshold: cfg.IdleThreshold,
+		trace:         tr,
+		traceFile:     traceFile,
+		connector:     cfg.Connector,
+		traceID:       traceID,
+	}
+	s.handler = s.buildHandler(http.FileServer(http.FS(sub)))
+	return s, nil
+}
+
+// Handler returns the root HTTP handler with security middleware applied.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// Token returns the active session token, or empty when running unauthenticated behind a proxy.
+func (s *Server) Token() string { return s.token }
+
+// Addr returns the configured listen address.
+func (s *Server) Addr() string { return s.addr }
+
+// LaunchURL returns the browser URL including the bootstrap token query parameter when enabled.
+func (s *Server) LaunchURL() string {
+	if s.token != "" {
+		return "http://" + s.addr + "/?token=" + url.QueryEscape(s.token)
+	}
+	return "http://" + s.addr + "/"
+}
+
+// Start listens on the configured address and shuts down cleanly when ctx is canceled.
+func (s *Server) Start(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", s.addr, err)
+	}
+	httpSrv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return <-errCh
+	}
+}
+
+func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/triage", s.handleTriage)
+	mux.HandleFunc("/api/profile", s.handleProfile)
+	mux.HandleFunc("/api/hotspots", s.handleHotspots)
+	mux.HandleFunc("/api/errors", s.handleErrors)
+	mux.HandleFunc("/api/episodes", s.handleEpisodes)
+	mux.HandleFunc("/api/graph", s.handleGraph)
+	mux.HandleFunc("/api/flamegraph", s.handleFlamegraph)
+	mux.HandleFunc("/api/span", s.handleSpan)
+	mux.HandleFunc("/api/slice", s.handleSlice)
+	mux.HandleFunc("/api/sql", s.handleSQL)
+	mux.HandleFunc("/api/upload", s.handleUpload)
+	mux.HandleFunc("/api/", s.handleAPINotFound)
+	mux.Handle("/", staticHandler)
+
+	return s.securityMiddleware(mux)
+}
+
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+
+		if !s.isAllowedHost(r.Host) {
+			writeJSONError(w, http.StatusForbidden, "forbidden host")
+			return
+		}
+
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		if isAPI {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isAllowedOrigin(origin) {
+				writeJSONError(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+		}
+
+		if r.URL.Path == "/" && r.Method == http.MethodGet && s.token != "" {
+			if qtok := r.URL.Query().Get("token"); qtok != "" && tokensEqual(qtok, s.token) {
+				http.SetCookie(w, &http.Cookie{
+					Name:     sessionCookieName,
+					Value:    s.token,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+				})
+				http.Redirect(w, r, "/", http.StatusFound)
+				return
+			}
+		}
+
+		if isAPI && r.URL.Path != "/api/health" && !s.isAuthorized(r) {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'self'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
+func (s *Server) isAllowedHost(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return false
+	}
+	if ingest.IsLoopbackAddr(host) {
+		return true
+	}
+	if s.allowedHost == "" {
+		return false
+	}
+	if strings.EqualFold(host, s.allowedHost) {
+		return true
+	}
+	if !strings.Contains(s.allowedHost, ":") {
+		if h, _, err := net.SplitHostPort(host); err == nil && strings.EqualFold(h, s.allowedHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isAllowedOrigin(rawOrigin string) bool {
+	u, err := url.Parse(rawOrigin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return s.isAllowedHost(u.Host)
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	if s.behindProxy && s.token == "" {
+		return true
+	}
+	if s.token == "" {
+		return false
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && tokensEqual(c.Value, s.token) {
+		return true
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if tokensEqual(strings.TrimSpace(auth[7:]), s.token) {
+			return true
+		}
+	}
+	if tok := strings.TrimSpace(r.Header.Get("X-Seismo-Token")); tok != "" && tokensEqual(tok, s.token) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	tr := s.activeTrace()
+	summary := profiler.Triage(tr, s.profilerConfig())
+	compact := profiler.FormatTriageCompact(summary)
+	writeJSON(w, http.StatusOK, triageResponse{
+		Summary: summary,
+		Compact: compact,
+		Tokens:  profiler.EstimateTokens(compact),
+	})
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	report := profiler.Profile(s.activeTrace(), s.profilerConfig())
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleHotspots(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	by := strings.TrimSpace(r.URL.Query().Get("by"))
+	if by == "" {
+		by = "tokens"
+	}
+	limit, err := parseIntQuery(r, "limit", defaultHotspotLimit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hs, err := profiler.Hotspots(s.activeTrace(), by, limit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if hs == nil {
+		hs = []profiler.Hotspot{}
+	}
+	writeJSON(w, http.StatusOK, hs)
+}
+
+func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	errs := profiler.Errors(s.activeTrace())
+	if errs == nil {
+		errs = []profiler.ErrorGroup{}
+	}
+	writeJSON(w, http.StatusOK, errs)
+}
+
+func (s *Server) handleEpisodes(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	tr := s.activeTrace()
+	pcfg := s.profilerConfig()
+	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
+	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+	if eps == nil {
+		eps = []model.Episode{}
+	}
+	writeJSON(w, http.StatusOK, eps)
+}
+
+func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	edges := profiler.BuildStateGraph(s.activeTrace().Spans)
+	if edges == nil {
+		edges = []model.StateEdge{}
+	}
+	writeJSON(w, http.StatusOK, edges)
+}
+
+func (s *Server) handleFlamegraph(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	tr := s.activeTrace()
+	pcfg := s.profilerConfig()
+	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
+	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+	episodeID := strings.TrimSpace(r.URL.Query().Get("episode_id"))
+	nodes := profiler.BuildFlamegraph(tr, episodeID, eps)
+	if nodes == nil {
+		nodes = []profiler.FlameNode{}
+	}
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+func (s *Server) handleSpan(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "id query parameter is required")
+		return
+	}
+	tr := s.activeTrace()
+	pcfg := s.profilerConfig()
+	gaps, _, _ := profiler.DetectIdleGaps(tr.Spans, pcfg.IdleGapThreshold)
+	eps := profiler.SegmentEpisodes(tr.Spans, gaps, pcfg)
+	detail, err := profiler.InspectSpan(tr, id, eps)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "id query parameter is required")
+		return
+	}
+	maxBytes, err := parseIntQuery(r, "max_bytes", defaultSliceMaxBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	maxLines, err := parseIntQuery(r, "max_lines", defaultSliceMaxLines)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := parseIntQuery(r, "offset", 0)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	noRedact, err := parseBoolQuery(r, "no_redact", false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.RLock()
+	tr := s.trace
+	traceFile := s.traceFile
+	conn := s.connector
+	traceID := s.traceID
+	s.mu.RUnlock()
+
+	if tr == nil {
+		tr = &profiler.Trace{}
+	}
+	sp, ok := tr.SpanByID(id)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("span %q not found", id))
+		return
+	}
+
+	raw := ingest.RawPayload{SpanID: id}
+	if traceFile != "" {
+		if loaded, loadErr := ingest.LoadPayloadFromFile(traceFile, id); loadErr == nil {
+			raw = loaded
+		}
+	} else if conn != nil {
+		ref := sp.Payload
+		if ref.SpanID == "" {
+			ref.SpanID = id
+		}
+		if ref.TraceID == "" {
+			ref.TraceID = firstNonEmpty(sp.TraceID, traceID, tr.TraceID)
+		}
+		if loaded, loadErr := conn.FetchPayload(r.Context(), ref); loadErr == nil {
+			raw = loaded
+		}
+	}
+
+	sliced := ingest.SlicePayload(raw, ingest.SliceOptions{
+		MaxBytes:    maxBytes,
+		MaxLines:    maxLines,
+		OffsetBytes: offset,
+		NoRedact:    noRedact,
+	})
+	writeJSON(w, http.StatusOK, sliced)
+}
+
+func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSQLBodyBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(body) > maxSQLBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	var req sqlRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		writeJSONError(w, http.StatusBadRequest, "query is required")
+		return
+	}
+	res, err := profiler.QuerySpans(s.activeTrace(), req.Query, req.Limit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read upload body")
+		return
+	}
+	if len(data) > maxUploadBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds 25MB limit")
+		return
+	}
+	tr, err := profiler.LoadJSONL(bytes.NewReader(data), "upload")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	s.trace = tr
+	s.traceFile = ""
+	s.traceID = tr.TraceID
+	s.mu.Unlock()
+
+	summary := profiler.Triage(tr, s.profilerConfig())
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
+	writeJSONError(w, http.StatusNotFound, "endpoint not found")
+}
+
+func (s *Server) activeTrace() *profiler.Trace {
+	s.mu.RLock()
+	tr := s.trace
+	s.mu.RUnlock()
+	if tr == nil {
+		return &profiler.Trace{}
+	}
+	return tr
+}
+
+func (s *Server) profilerConfig() profiler.Config {
+	cfg := profiler.DefaultConfig()
+	if s.idleThreshold > 0 {
+		cfg.IdleGapThreshold = s.idleThreshold
+	}
+	return cfg
+}
+
+func generateToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func tokensEqual(a, b string) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return false
+	}
+	return true
+}
+
+func parseIntQuery(r *http.Request, key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer for %q", key)
+	}
+	return v, nil
+}
+
+func parseBoolQuery(r *http.Request, key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for %q", key)
+	}
+	return v, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}

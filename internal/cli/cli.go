@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
 	"github.com/Medhansh404/seismo/internal/version"
@@ -29,12 +30,6 @@ type stubCommand struct {
 }
 
 var plannedCommands = map[string]stubCommand{
-	"mcp": {
-		Name:    "mcp",
-		Phase:   "Phase 3",
-		Status:  "planned",
-		Summary: "Zero-port stdio MCP server exposing token-budgeted progressive zoom tools for debugging agents.",
-	},
 	"ui": {
 		Name:    "ui",
 		Phase:   "Phase 4",
@@ -43,9 +38,13 @@ var plannedCommands = map[string]stubCommand{
 	},
 }
 
-// Run executes the seismo CLI with the given arguments and writes output to
-// stdout and stderr, returning the process exit code.
+// Run executes the seismo CLI using os.Stdin and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
+	return RunWithIO(args, os.Stdin, stdout, stderr)
+}
+
+// RunWithIO executes the seismo CLI with explicit I/O streams and returns the exit code.
+func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0
@@ -80,6 +79,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runIngest(rest, stdout, stderr)
 	case "slice":
 		return runSlice(rest, stdout, stderr)
+	case "sql":
+		return runSQL(rest, stdout, stderr)
+	case "mcp":
+		return runMCP(rest, stdin, stdout, stderr)
 	}
 
 	if stub, ok := plannedCommands[cmd]; ok {
@@ -798,6 +801,122 @@ func runSlice(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runSQL(args []string, stdout, stderr io.Writer) int {
+	const usage = `Usage: seismo sql --file <path> --query "SELECT ..." [--limit 100] [--json]`
+	fs := flag.NewFlagSet("seismo sql", flag.ContinueOnError)
+	filePath := fs.String("file", "", "Path to JSONL trace file")
+	query := fs.String("query", "", "Read-only SELECT query over span headers")
+	limit := fs.Int("limit", 100, "Maximum number of rows to return")
+	asJSON := fs.Bool("json", false, "Output QueryResult as JSON")
+
+	if code, ok := parseFlags("sql", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+	if strings.TrimSpace(*filePath) == "" || strings.TrimSpace(*query) == "" {
+		fmt.Fprintf(stderr, "seismo sql: --file and --query are required\n%s\n", usage)
+		return 2
+	}
+
+	trace, err := profiler.LoadFile(*filePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo sql: %v\n", err)
+		return 1
+	}
+
+	res, err := profiler.QuerySpans(trace, *query, *limit)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo sql: %v\n", err)
+		return 2
+	}
+
+	if *asJSON {
+		if err := writeJSON(stdout, res); err != nil {
+			fmt.Fprintf(stderr, "seismo sql: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(res.Rows) == 0 {
+		fmt.Fprintln(stdout, "No matching rows.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, strings.Join(res.Columns, "\t"))
+	for _, row := range res.Rows {
+		cells := make([]string, len(row))
+		for i, v := range row {
+			cells[i] = formatSQLCell(v)
+		}
+		fmt.Fprintln(tw, strings.Join(cells, "\t"))
+	}
+	_ = tw.Flush()
+	if res.Truncated {
+		fmt.Fprintf(stdout, "(truncated to %d rows)\n", res.RowCount)
+	}
+	return 0
+}
+
+func formatSQLCell(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo mcp [--file <path>] [--backend <name> --trace <id> --url <url>] [--idle-threshold 5m]"
+	fs := flag.NewFlagSet("seismo mcp", flag.ContinueOnError)
+	filePath := fs.String("file", "", "Default local JSONL trace file")
+	backend := fs.String("backend", "", "Default external backend: langfuse|langsmith|mlflow|tempo|clickhouse")
+	traceID := fs.String("trace", "", "Default trace ID (required with --backend)")
+	baseURL := fs.String("url", "", "Backend base URL")
+	project := fs.String("project", "", "Project name (LangSmith)")
+	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
+	database := fs.String("database", "", "Database name (ClickHouse)")
+	table := fs.String("table", "", "Table name (ClickHouse)")
+	idleThreshold := fs.Duration("idle-threshold", profiler.DefaultConfig().IdleGapThreshold, "Idle gap threshold for episode folding")
+
+	if code, ok := parseFlags("mcp", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	var conn ingest.Connector
+	if strings.TrimSpace(*backend) != "" {
+		if strings.TrimSpace(*traceID) == "" {
+			fmt.Fprintf(stderr, "seismo mcp: --trace is required with --backend\n%s\n", usage)
+			return 2
+		}
+		var err error
+		conn, err = buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo mcp: %v\n", err)
+			return 2
+		}
+	}
+
+	cfg := mcp.ServerConfig{
+		DefaultFile:    strings.TrimSpace(*filePath),
+		DefaultBackend: strings.TrimSpace(*backend),
+		DefaultTraceID: strings.TrimSpace(*traceID),
+		DefaultURL:     strings.TrimSpace(*baseURL),
+		Connector:      conn,
+		IdleThreshold:  *idleThreshold,
+		Stderr:         stderr,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := mcp.NewServer(cfg)
+	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "seismo mcp: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func buildConnector(backend, baseURL, project, experiment, database, table string) (ingest.Connector, error) {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "langfuse":
@@ -948,7 +1067,7 @@ func printUsage(w io.Writer) {
 Usage:
   seismo <command> [flags]
 
-Phase 1 Profiler Commands (support --json):
+Profiler & Analytical Commands (10 ADR-0004 verbs, support --json):
   triage     Zoom 0 Run MRI digest with idle-gap folding & anomaly bookmarks
   profile    Multi-scale episode, breakdown, critical-path & state-graph report
   hotspots   Top offending spans/groups by tokens, cost, duration, p95, cache_misses, or errors
@@ -957,17 +1076,18 @@ Phase 1 Profiler Commands (support --json):
   graph      Compressed Zoom 1 state-transition graph
   diff       Structural and economic regression diff between two traces
   span       Zoom 2 structural inspection for a single span
-
-Phase 2 Ingestion & Zoom 3 Slicing Commands (support --json):
-  ingest     Read-only external pull connectors (pull) & loopback OTLP receiver (otlp)
   slice      Zoom 3 bounded, default-redacted payload slice for a single span
+  sql        Read-only analytical SELECT queries over span header metadata
+
+Ingestion & Agent Protocol Commands:
+  ingest     Read-only external pull connectors (pull) & loopback OTLP receiver (otlp)
+  mcp        Zero-port stdio MCP server exposing all 10 progressive-zoom tools
 
 Utility Commands:
   version    Print version and build metadata (supports --json)
   help       Show this help message
 
-Roadmap Commands (Phase 3-4 stubs, support --json):
-  mcp        Zero-port stdio MCP server for debugging agents (Phase 3)
+Roadmap Commands (Phase 4 stub, supports --json):
   ui         Loopback-only embedded Canvas/WebGL UI (Phase 4)
 `)
 }

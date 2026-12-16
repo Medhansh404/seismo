@@ -1,0 +1,49 @@
+# Go build outputs & binaries
+/seismo
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+
+# Go coverage & profiling artifacts
+*.out
+coverage.*
+*.prof
+cpu.pprof
+mem.pprof
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local databases & ephemeral caches
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+
+# Frontend / embedded UI build artifacts
+node_modules/
+dist/
+.vite/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Temporary files
+tmp/
+*.tmp
+*.bak
+*.log

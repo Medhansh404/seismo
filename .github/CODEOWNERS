@@ -1,0 +1,5 @@
+# Default code owner for the seismo repository.
+# Replace @Medhansh404 with your GitHub username or team handle
+# (e.g., @your-handle or @seismo/maintainers) before enabling branch protection
+# rules that require code owner review.
+* @Medhansh404

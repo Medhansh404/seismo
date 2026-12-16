@@ -1,0 +1,10 @@
+.git
+bin
+docs
+eval
+.github
+*.md
+*.db
+*.sqlite*
+.env*
+.DS_Store

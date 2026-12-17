@@ -1,0 +1,16 @@
+{
+  "id": "silent_tool_failure",
+  "category": "silent_failure",
+  "title": "Silent HTTP 200 stale-index failure in fetch_inventory",
+  "prompt": "Diagnose why trace eval-silent-fail produced degraded fulfillment recommendations even though every span returned status ok. Identify the culprit span_id, episode_id, failure mode, and payload evidence.",
+  "corpus_file": "eval/corpus/silent_tool_failure.jsonl",
+  "expected_span_id": "silent-022",
+  "expected_episode_id": "ep-1",
+  "expected_failure_mode": "silent_tool_failure",
+  "required_keywords": [
+    "fetch_inventory",
+    "upstream_index_stale",
+    "silent-022"
+  ],
+  "max_acceptable_tokens": 2000
+}

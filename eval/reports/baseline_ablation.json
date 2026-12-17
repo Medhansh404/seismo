@@ -1,0 +1,1994 @@
+{
+  "generated_at": "2026-12-17T04:44:40.549771Z",
+  "mode": "offline",
+  "results": [
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 9343,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.97,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 69.17,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Prompt cache hit dropped from 85% to 4% at span cache-018 (review_mcp_hunk); prompt prefix mutated",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit=4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library discipline. Always inspect diff hunks, err..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 9343,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 1.82,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 69.17,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Prompt cache hit dropped from 85% to 4% at span cache-018 (review_mcp_hunk); prompt prefix mutated",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit=4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library discipline. Always inspect diff hunks, err..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 9343,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 1.17,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 69.17,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Prompt cache hit dropped from 85% to 4% at span cache-018 (review_mcp_hunk); prompt prefix mutated",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit=4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library discipline. Always inspect diff hunks, err..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 116,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.7,
+      "root_cause_accuracy": 0.9333,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 96.02,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Triage bookmark cache_miss_spike at cache-018: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 116,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.46,
+      "root_cause_accuracy": 0.9333,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 96.02,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Triage bookmark cache_miss_spike at cache-018: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 116,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.45,
+      "root_cause_accuracy": 0.9333,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 96.02,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Triage bookmark cache_miss_spike at cache-018: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 2348,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 1.54,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.18,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Cache hit ratio collapsed at span cache-018 (review_mcp_hunk): cache_hit_ratio dropped from 85% to 4%; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit_ratio dropped from 85% to 4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 2348,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 0.86,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.18,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Cache hit ratio collapsed at span cache-018 (review_mcp_hunk): cache_hit_ratio dropped from 85% to 4%; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit_ratio dropped from 85% to 4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 2348,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 0.81,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.18,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "Cache hit ratio collapsed at span cache-018 (review_mcp_hunk): cache_hit_ratio dropped from 85% to 4%; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "review_mcp_hunk",
+          "cache_hit_ratio dropped from 85% to 4%",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 1.13,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.84,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.71,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.82,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.56,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "cache_busting_prompt",
+      "category": "cache_efficiency",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 501,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.53,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.4,
+      "diagnosis": {
+        "culprit_span_id": "cache-018",
+        "episode_id": "ep-1",
+        "failure_mode": "cache_miss_spike",
+        "explanation": "cache_miss_spike at span cache-018 (review_mcp_hunk); ttft=260ms; tokens=8540 cache=4%; Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...; input slice: [CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go...",
+        "evidence": [
+          "- medium cache_miss_spike [cache-018/ep-1]: Cache miss spike in review_mcp_hunk: hit ratio dropped from 8...",
+          "review_mcp_hunk",
+          "ep-1",
+          "ttft_ms=260",
+          "[CURRENT_TIMESTAMP=2026-03-10T10:00:07.790Z] SYSTEM: You are a senior Go code reviewer enforcing ADR-0002 security invariants, Header-First profiling architecture, and strict Go standard library di..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 19432,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 1.21,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 11.67,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "no fault signature detected in visible spans"
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 19432,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 1.84,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 66.67,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "failure_mode": "loop_window",
+        "explanation": "Repeated search_docs loop (36x) starting at span loop-010 burning excess tokens",
+        "evidence": [
+          "search_docs",
+          "repetitions=36"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 19432,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 1.45,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 66.67,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "failure_mode": "loop_window",
+        "explanation": "Repeated search_docs loop (36x) starting at span loop-010 burning excess tokens",
+        "evidence": [
+          "search_docs",
+          "repetitions=36"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 114,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.61,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.85,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "Triage bookmark loop_window at loop-010: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 114,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.84,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.85,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "Triage bookmark loop_window at loop-010: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 114,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.63,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.85,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "Triage bookmark loop_window at loop-010: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 960,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.94,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.51,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "failure_mode": "loop_window",
+        "explanation": "State graph loop search_docs -\u003e refine_query (36x, 239400 tokens) started at span loop-010",
+        "evidence": [
+          "search_docs",
+          "refine_query",
+          "count=36"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 960,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.68,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.51,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "failure_mode": "loop_window",
+        "explanation": "State graph loop search_docs -\u003e refine_query (36x, 239400 tokens) started at span loop-010",
+        "evidence": [
+          "search_docs",
+          "refine_query",
+          "count=36"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 960,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.65,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 97.51,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "failure_mode": "loop_window",
+        "explanation": "State graph loop search_docs -\u003e refine_query (36x, 239400 tokens) started at span loop-010",
+        "evidence": [
+          "search_docs",
+          "refine_query",
+          "count=36"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.87,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.63,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.86,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.65,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.74,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "deep_tool_loop",
+      "category": "loop_detection",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 295,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.55,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.62,
+      "diagnosis": {
+        "culprit_span_id": "loop-010",
+        "episode_id": "ep-1",
+        "failure_mode": "loop_window",
+        "explanation": "loop_window at span loop-010 (search_docs); Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+        "evidence": [
+          "- high loop_window [loop-010/ep-1]: Loop detected on search_docs -\u003e refine_query (6 repetitions i...",
+          "search_docs",
+          "ep-1"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 21802,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 6,
+      "wall_time_ms": 1.41,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 9.17,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "no fault signature detected in visible spans"
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 21802,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 6,
+      "wall_time_ms": 1.49,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 64.17,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "failure_mode": "first_root_error",
+        "explanation": "Root error in span md-092 (query_db) with error_signature=db_timeout",
+        "evidence": [
+          "query_db",
+          "db_timeout",
+          "status=error"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 21802,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 6,
+      "wall_time_ms": 1.48,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 64.17,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "failure_mode": "first_root_error",
+        "explanation": "Root error in span md-092 (query_db) with error_signature=db_timeout",
+        "evidence": [
+          "query_db",
+          "db_timeout",
+          "status=error"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 174,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.97,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.8,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Triage bookmark first_root_error at md-092: First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 174,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.74,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.8,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Triage bookmark first_root_error at md-092: First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 174,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 1.01,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.8,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Triage bookmark first_root_error at md-092: First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 425,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 1.09,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 98.26,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Root error db_timeout (2x) originated at span md-092 in ep-4",
+        "evidence": [
+          "db_timeout",
+          "ep4_verify_db_snapshot",
+          "query_db",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 425,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 1.04,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 98.26,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Root error db_timeout (2x) originated at span md-092 in ep-4",
+        "evidence": [
+          "db_timeout",
+          "ep4_verify_db_snapshot",
+          "query_db",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 425,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.89,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 98.26,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "Root error db_timeout (2x) originated at span md-092 in ep-4",
+        "evidence": [
+          "db_timeout",
+          "ep4_verify_db_snapshot",
+          "query_db",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.86,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.91,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.87,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.78,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.84,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "multiday_idle_spike",
+      "category": "long_horizon",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 341,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.91,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.61,
+      "diagnosis": {
+        "culprit_span_id": "md-092",
+        "episode_id": "ep-4",
+        "failure_mode": "first_root_error",
+        "explanation": "first_root_error at span md-092 (query_db); error_signature=db_timeout; First root error in query_db: db_timeout",
+        "evidence": [
+          "- critical first_root_error [md-092/ep-4]: First root error in query_db: db_timeout",
+          "query_db",
+          "db_timeout",
+          "ep-4"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 16279,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.73,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 12.92,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "no fault signature detected in visible spans"
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 16279,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 0.88,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 67.92,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "failure_mode": "p95_outlier",
+        "explanation": "Latency outlier span p95-044 (w4_assess_risk_narrative) took 24800ms (ttft=11400ms) vs median 410ms",
+        "evidence": [
+          "w4_assess_risk_narrative",
+          "duration_ms=24800",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 16279,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 3,
+      "wall_time_ms": 1,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 67.92,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "failure_mode": "p95_outlier",
+        "explanation": "Latency outlier span p95-044 (w4_assess_risk_narrative) took 24800ms (ttft=11400ms) vs median 410ms",
+        "evidence": [
+          "w4_assess_risk_narrative",
+          "duration_ms=24800",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 115,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.46,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.82,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "Triage bookmark p95_outlier at p95-044: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 115,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.57,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.82,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "Triage bookmark p95_outlier at p95-044: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 115,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.45,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.82,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "Triage bookmark p95_outlier at p95-044: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95..."
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 3983,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 0.77,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.35,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "failure_mode": "p95_outlier",
+        "explanation": "Latency outlier p95-044 (w4_assess_risk_narrative) took 24800ms (ttft=11400ms)",
+        "evidence": [
+          "w4_assess_risk_narrative",
+          "duration_ms=24800",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 3983,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 0.58,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.35,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "failure_mode": "p95_outlier",
+        "explanation": "Latency outlier p95-044 (w4_assess_risk_narrative) took 24800ms (ttft=11400ms)",
+        "evidence": [
+          "w4_assess_risk_narrative",
+          "duration_ms=24800",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 3983,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 4,
+      "wall_time_ms": 0.72,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 91.35,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "failure_mode": "p95_outlier",
+        "explanation": "Latency outlier p95-044 (w4_assess_risk_narrative) took 24800ms (ttft=11400ms)",
+        "evidence": [
+          "w4_assess_risk_narrative",
+          "duration_ms=24800",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.46,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.6,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.44,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.67,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.45,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "p95_latency_outlier",
+      "category": "latency_outlier",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 338,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.66,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 99.48,
+      "diagnosis": {
+        "culprit_span_id": "p95-044",
+        "episode_id": "ep-1",
+        "failure_mode": "p95_outlier",
+        "explanation": "p95_outlier at span p95-044 (w4_assess_risk_narrative); duration=24800ms; ttft=11400ms; tokens=2910 cache=80%; P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+        "evidence": [
+          "- medium p95_outlier [p95-044/ep-1]: P95 latency outlier in w4_assess_risk_narrative: 24800ms (p95...",
+          "w4_assess_risk_narrative",
+          "ep-1",
+          "ttft_ms=11400"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 12535,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.55,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 14.17,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "no fault signature detected in visible spans"
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 12535,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.57,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 69.17,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure payload: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 12535,
+      "schema_overhead_tokens": 2748,
+      "turns_to_diagnosis": 2,
+      "wall_time_ms": 0.55,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 69.17,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure payload: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 86,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.41,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 44.83,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "triage reported no structural anomalies and drill-down tools are disabled"
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 86,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.27,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 44.83,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "triage reported no structural anomalies and drill-down tools are disabled"
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 86,
+      "schema_overhead_tokens": 95,
+      "turns_to_diagnosis": 1,
+      "wall_time_ms": 0.25,
+      "root_cause_accuracy": 0,
+      "span_match": false,
+      "failure_mode_match": false,
+      "agent_nativeness_score": 44.83,
+      "diagnosis": {
+        "culprit_span_id": "",
+        "failure_mode": "unknown",
+        "explanation": "triage reported no structural anomalies and drill-down tools are disabled"
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 4053,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 13,
+      "wall_time_ms": 1.52,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 81.88,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 4053,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 13,
+      "wall_time_ms": 1.29,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 81.88,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 4053,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 13,
+      "wall_time_ms": 1.42,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 81.88,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 1851,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 1.16,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 1851,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 1.31,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 1851,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 1.14,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"[REDACTED_EMAIL]\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "tokens_to_diagnosis": 1854,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 0.98,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "tokens_to_diagnosis": 1854,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 0.83,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    },
+    {
+      "scenario_id": "silent_tool_failure",
+      "category": "silent_failure",
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "tokens_to_diagnosis": 1854,
+      "schema_overhead_tokens": 896,
+      "turns_to_diagnosis": 11,
+      "wall_time_ms": 0.97,
+      "root_cause_accuracy": 1,
+      "span_match": true,
+      "failure_mode_match": true,
+      "agent_nativeness_score": 86.29,
+      "diagnosis": {
+        "culprit_span_id": "silent-022",
+        "failure_mode": "silent_tool_failure",
+        "explanation": "Tool fetch_inventory (silent-022) returned status=ok with silent failure: {\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}",
+        "evidence": [
+          "fetch_inventory",
+          "{\"http_status\":200,\"warning\":\"upstream_index_stale\",\"rows\":0,\"contact\":\"ops@example.com\",\"warehouse\":\"us-central-01\",\"as_of\":\"2026-03-08T00:00:00Z\"}"
+        ]
+      }
+    }
+  ],
+  "summary": [
+    {
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "legacy_small",
+      "scenarios": 5,
+      "avg_tokens": 15878.2,
+      "avg_turns": 3.4,
+      "avg_wall_ms": 0.97,
+      "avg_accuracy": 0.2,
+      "schema_tokens": 2748,
+      "avg_ans": 23.42,
+      "token_savings_ratio": 1
+    },
+    {
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "mid_tier",
+      "scenarios": 5,
+      "avg_tokens": 15878.2,
+      "avg_turns": 3.4,
+      "avg_wall_ms": 1.32,
+      "avg_accuracy": 1,
+      "schema_tokens": 2748,
+      "avg_ans": 67.42,
+      "token_savings_ratio": 1
+    },
+    {
+      "tool_config": "raw_backend_mcp",
+      "agent_profile": "frontier",
+      "scenarios": 5,
+      "avg_tokens": 15878.2,
+      "avg_turns": 3.4,
+      "avg_wall_ms": 1.13,
+      "avg_accuracy": 1,
+      "schema_tokens": 2748,
+      "avg_ans": 67.42,
+      "token_savings_ratio": 1
+    },
+    {
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "legacy_small",
+      "scenarios": 5,
+      "avg_tokens": 121,
+      "avg_turns": 1,
+      "avg_wall_ms": 0.63,
+      "avg_accuracy": 0.7867,
+      "schema_tokens": 95,
+      "avg_ans": 88.06,
+      "token_savings_ratio": 131.22
+    },
+    {
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "mid_tier",
+      "scenarios": 5,
+      "avg_tokens": 121,
+      "avg_turns": 1,
+      "avg_wall_ms": 0.58,
+      "avg_accuracy": 0.7867,
+      "schema_tokens": 95,
+      "avg_ans": 88.06,
+      "token_savings_ratio": 131.22
+    },
+    {
+      "tool_config": "seismo_triage_only",
+      "agent_profile": "frontier",
+      "scenarios": 5,
+      "avg_tokens": 121,
+      "avg_turns": 1,
+      "avg_wall_ms": 0.56,
+      "avg_accuracy": 0.7867,
+      "schema_tokens": 95,
+      "avg_ans": 88.06,
+      "token_savings_ratio": 131.22
+    },
+    {
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "legacy_small",
+      "scenarios": 5,
+      "avg_tokens": 2353.8,
+      "avg_turns": 5.4,
+      "avg_wall_ms": 1.17,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 92.04,
+      "token_savings_ratio": 6.75
+    },
+    {
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "mid_tier",
+      "scenarios": 5,
+      "avg_tokens": 2353.8,
+      "avg_turns": 5.4,
+      "avg_wall_ms": 0.89,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 92.04,
+      "token_savings_ratio": 6.75
+    },
+    {
+      "tool_config": "seismo_no_bookmarks",
+      "agent_profile": "frontier",
+      "scenarios": 5,
+      "avg_tokens": 2353.8,
+      "avg_turns": 5.4,
+      "avg_wall_ms": 0.9,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 92.04,
+      "token_savings_ratio": 6.75
+    },
+    {
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "legacy_small",
+      "scenarios": 5,
+      "avg_tokens": 665.2,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.9,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.87
+    },
+    {
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "mid_tier",
+      "scenarios": 5,
+      "avg_tokens": 665.2,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.86,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.87
+    },
+    {
+      "tool_config": "seismo_full_redacted",
+      "agent_profile": "frontier",
+      "scenarios": 5,
+      "avg_tokens": 665.2,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.8,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.87
+    },
+    {
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "legacy_small",
+      "scenarios": 5,
+      "avg_tokens": 665.8,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.78,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.85
+    },
+    {
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "mid_tier",
+      "scenarios": 5,
+      "avg_tokens": 665.8,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.68,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.85
+    },
+    {
+      "tool_config": "seismo_full_unredacted",
+      "agent_profile": "frontier",
+      "scenarios": 5,
+      "avg_tokens": 665.8,
+      "avg_turns": 4,
+      "avg_wall_ms": 0.72,
+      "avg_accuracy": 1,
+      "schema_tokens": 896,
+      "avg_ans": 96.48,
+      "token_savings_ratio": 23.85
+    }
+  ]
+}

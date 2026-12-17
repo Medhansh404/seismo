@@ -1,0 +1,16 @@
+{
+  "id": "cache_busting_prompt",
+  "category": "cache_efficiency",
+  "title": "Prompt cache busting from dynamic timestamp prefix mutation",
+  "prompt": "Diagnose why uncached input token usage and cost spiked mid-run in trace eval-cache-bust. Identify the exact span_id where the cache hit ratio collapsed, the episode_id, and the failure mode.",
+  "corpus_file": "eval/corpus/cache_busting_prompt.jsonl",
+  "expected_span_id": "cache-018",
+  "expected_episode_id": "ep-1",
+  "expected_failure_mode": "cache_miss_spike",
+  "required_keywords": [
+    "cache",
+    "cache-018",
+    "timestamp"
+  ],
+  "max_acceptable_tokens": 1200
+}

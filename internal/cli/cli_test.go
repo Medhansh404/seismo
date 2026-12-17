@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Medhansh404/seismo/internal/eval"
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
@@ -864,6 +865,90 @@ func TestPhase4UICommand(t *testing.T) {
 		}
 		if stderr.Len() == 0 {
 			t.Fatalf("expected refusal message on stderr")
+		}
+	})
+}
+
+func TestPhase5EvalCommand(t *testing.T) {
+	scenariosDir := filepath.Clean("../../eval/scenarios")
+
+	t.Run("help", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"eval", "--help"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Usage: seismo eval") {
+			t.Fatalf("unexpected help output: %q", stdout.String())
+		}
+	})
+
+	t.Run("missing_subcommand_exit_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"eval"}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Fatalf("expected error message on stderr")
+		}
+	})
+
+	t.Run("list_json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"eval", "list", "--scenarios", scenariosDir, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var scenarios []eval.Scenario
+		if err := json.Unmarshal(stdout.Bytes(), &scenarios); err != nil {
+			t.Fatalf("invalid JSON: %v\nraw=%s", err, stdout.String())
+		}
+		if len(scenarios) != 5 {
+			t.Fatalf("len(scenarios) = %d, want 5", len(scenarios))
+		}
+	})
+
+	t.Run("run_offline_json_and_outputs", func(t *testing.T) {
+		outDir := t.TempDir()
+		outMD := filepath.Join(outDir, "ablation.md")
+		outJSON := filepath.Join(outDir, "ablation.json")
+
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"eval", "run",
+			"--scenarios", scenariosDir,
+			"--mode", "offline",
+			"--out-md", outMD,
+			"--out-json", outJSON,
+			"--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+
+		var report eval.SuiteReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("invalid SuiteReport JSON: %v\nraw=%s", err, stdout.String())
+		}
+		if len(report.Results) == 0 || len(report.Summary) == 0 {
+			t.Fatalf("expected non-empty results and summary, got results=%d summary=%d", len(report.Results), len(report.Summary))
+		}
+
+		mdBytes, err := os.ReadFile(outMD)
+		if err != nil || len(mdBytes) == 0 {
+			t.Fatalf("expected non-empty markdown report at %q (err=%v)", outMD, err)
+		}
+		jsonBytes, err := os.ReadFile(outJSON)
+		if err != nil || len(jsonBytes) == 0 {
+			t.Fatalf("expected non-empty json report at %q (err=%v)", outJSON, err)
+		}
+		var fileReport eval.SuiteReport
+		if err := json.Unmarshal(jsonBytes, &fileReport); err != nil {
+			t.Fatalf("invalid written JSON report: %v", err)
+		}
+		if len(fileReport.Summary) != len(report.Summary) {
+			t.Fatalf("written report summary len = %d, want %d", len(fileReport.Summary), len(report.Summary))
 		}
 	})
 }

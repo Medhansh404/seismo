@@ -23,6 +23,11 @@ import (
 	"github.com/Medhansh404/seismo/internal/version"
 )
 
+const (
+	defaultFetchTimeout = 10 * time.Minute
+	defaultSliceTimeout = 60 * time.Second
+)
+
 // Run executes the seismo CLI using os.Stdin and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
 	return RunWithIO(args, os.Stdin, stdout, stderr)
@@ -570,7 +575,7 @@ func runIngest(args []string, stdout, stderr io.Writer) int {
 }
 
 func runIngestPull(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo ingest pull --backend langfuse|langsmith|mlflow|tempo|clickhouse --trace <id> [--url ...] [--project ...] [--out <file.jsonl>] [--triage] [--json]"
+	const usage = "Usage: seismo ingest pull --backend langfuse|langsmith|mlflow|tempo|clickhouse --trace <id> [--url ...] [--project ...] [--out <file.jsonl>] [--timeout 10m] [--triage] [--json]"
 	fs := flag.NewFlagSet("seismo ingest pull", flag.ContinueOnError)
 	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
 	traceID := fs.String("trace", "", "Trace ID to fetch")
@@ -580,11 +585,16 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 	database := fs.String("database", "", "Database name (ClickHouse)")
 	table := fs.String("table", "", "Table name (ClickHouse)")
 	outPath := fs.String("out", "", "Write pulled headers as JSONL to path")
+	timeout := fs.Duration("timeout", defaultFetchTimeout, "Overall timeout for pulling trace headers")
 	doTriage := fs.Bool("triage", false, "Run Zoom 0 triage on pulled trace")
 	asJSON := fs.Bool("json", false, "Output result as JSON")
 
 	if code, ok := parseFlags("ingest pull", usage, fs, args, stdout, stderr); !ok {
 		return code
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(stderr, "seismo ingest pull: --timeout must be positive\n%s\n", usage)
+		return 2
 	}
 	if strings.TrimSpace(*backend) == "" || strings.TrimSpace(*traceID) == "" {
 		fmt.Fprintf(stderr, "seismo ingest pull: --backend and --trace are required\n%s\n", usage)
@@ -597,7 +607,9 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
 	defer cancel()
 
 	headers, err := conn.FetchHeaders(ctx, *traceID)
@@ -697,7 +709,7 @@ func runIngestOTLP(args []string, stdout, stderr io.Writer) int {
 }
 
 func runSlice(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo slice (--file <path> | --backend <name> --trace <id>) --id <span_id> [--max-bytes 4096] [--max-lines 80] [--offset 0] [--no-redact] [--json]"
+	const usage = "Usage: seismo slice (--file <path> | --backend <name> --trace <id>) --id <span_id> [--max-bytes 4096] [--max-lines 80] [--offset 0] [--timeout 60s] [--no-redact] [--json]"
 	fs := flag.NewFlagSet("seismo slice", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local trace file")
 	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
@@ -711,11 +723,16 @@ func runSlice(args []string, stdout, stderr io.Writer) int {
 	maxBytes := fs.Int("max-bytes", 4096, "Maximum bytes per input/output slice")
 	maxLines := fs.Int("max-lines", 80, "Maximum lines per input/output slice")
 	offset := fs.Int("offset", 0, "Byte offset into raw input/output")
+	timeout := fs.Duration("timeout", defaultSliceTimeout, "Timeout for fetching remote span payload")
 	noRedact := fs.Bool("no-redact", false, "Disable default outbound secret/PII redaction")
 	asJSON := fs.Bool("json", false, "Output PayloadSlice as JSON")
 
 	if code, ok := parseFlags("slice", usage, fs, args, stdout, stderr); !ok {
 		return code
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(stderr, "seismo slice: --timeout must be positive\n%s\n", usage)
+		return 2
 	}
 
 	hasFile := strings.TrimSpace(*filePath) != ""
@@ -743,7 +760,9 @@ func runSlice(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "seismo slice: %v\n", cerr)
 			return 2
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := context.WithTimeout(sigCtx, *timeout)
 		defer cancel()
 		raw, err = conn.FetchPayload(ctx, model.PayloadRef{
 			Backend: conn.Name(),
@@ -901,7 +920,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runUI(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo ui [--file <path> | --backend <name> [--trace <id>]] [--url <url>] [--addr 127.0.0.1:8787] [--open] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m]"
+	const usage = "Usage: seismo ui [--file <path> | --backend <name> [--trace <id>]] [--url <url>] [--addr 127.0.0.1:8787] [--open] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m] [--timeout 10m]"
 	fs := flag.NewFlagSet("seismo ui", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local JSONL trace file")
 	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
@@ -917,9 +936,14 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	behindProxy := fs.Bool("behind-proxy", false, "Acknowledge reverse-proxy auth for non-loopback binds")
 	allowedHost := fs.String("allowed-host", "", "Additional allowed Host header behind reverse proxy")
 	idleThreshold := fs.Duration("idle-threshold", profiler.DefaultConfig().IdleGapThreshold, "Idle gap threshold for episode folding")
+	timeout := fs.Duration("timeout", defaultFetchTimeout, "Overall timeout for initial trace header fetch")
 
 	if code, ok := parseFlags("ui", usage, fs, args, stdout, stderr); !ok {
 		return code
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(stderr, "seismo ui: --timeout must be positive\n%s\n", usage)
+		return 2
 	}
 
 	hasFile := strings.TrimSpace(*filePath) != ""
@@ -928,6 +952,9 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "seismo ui: --file and --backend cannot be used together\n%s\n", usage)
 		return 2
 	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	var trace *profiler.Trace
 	var conn ingest.Connector
@@ -947,7 +974,7 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 		}
 		connBaseURL, connHint = connectorMetaFromEnv(*backend, *baseURL)
 		if tid := strings.TrimSpace(*traceID); tid != "" {
-			fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			fetchCtx, cancel := context.WithTimeout(sigCtx, *timeout)
 			defer cancel()
 			headers, herr := conn.FetchHeaders(fetchCtx, tid)
 			if herr != nil {
@@ -990,10 +1017,7 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+	if err := srv.Start(sigCtx); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "seismo ui: %v\n", err)
 		return 1
 	}

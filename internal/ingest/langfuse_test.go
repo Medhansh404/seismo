@@ -3,9 +3,15 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,11 +37,15 @@ func TestNewLangfuseConnectorValidation(t *testing.T) {
 
 func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	pub, sec := lfTestKeys()
+	var mu sync.Mutex
 	var methods []string
 	var pages []string
+	var v2Probes int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		methods = append(methods, r.Method)
+		mu.Unlock()
 		if r.Method != http.MethodGet {
 			t.Errorf("expected GET only, got %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -49,6 +59,12 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/public/v2/observations":
+			mu.Lock()
+			v2Probes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"not found"}`))
 		case "/api/public/traces":
 			if r.URL.Query().Get("limit") != "5" {
 				t.Errorf("expected limit=5, got %q", r.URL.Query().Get("limit"))
@@ -73,7 +89,9 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 				t.Errorf("expected limit=100, got %q", r.URL.Query().Get("limit"))
 			}
 			page := r.URL.Query().Get("page")
+			mu.Lock()
 			pages = append(pages, page)
+			mu.Unlock()
 			if page == "1" {
 				_, _ = w.Write([]byte(`{
 					"data": [
@@ -175,8 +193,15 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchHeaders: %v", err)
 	}
-	if len(pages) != 2 || pages[0] != "1" || pages[1] != "2" {
-		t.Fatalf("expected pagination across pages 1 and 2, got %v", pages)
+	mu.Lock()
+	gotPages := append([]string(nil), pages...)
+	gotProbes := v2Probes
+	mu.Unlock()
+	if gotProbes != 1 {
+		t.Fatalf("expected 1 v2 probe on first FetchHeaders, got %d", gotProbes)
+	}
+	if len(gotPages) != 2 || gotPages[0] != "1" || gotPages[1] != "2" {
+		t.Fatalf("expected pagination across pages 1 and 2, got %v", gotPages)
 	}
 	if len(headers) != 4 {
 		t.Fatalf("expected 4 headers, got %d", len(headers))
@@ -233,8 +258,479 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 		t.Fatalf("unexpected payload metadata: %+v", payload.Metadata)
 	}
 
-	if len(methods) != 4 {
-		t.Fatalf("expected 4 GET requests, got %d", len(methods))
+	// Second FetchHeaders must reuse cached v1 mode with zero additional v2 probes.
+	headers2, err := conn.FetchHeaders(ctx, "tr-1")
+	if err != nil {
+		t.Fatalf("second FetchHeaders: %v", err)
+	}
+	if len(headers2) != 4 {
+		t.Fatalf("expected 4 headers on second FetchHeaders, got %d", len(headers2))
+	}
+	mu.Lock()
+	gotProbes = v2Probes
+	gotMethods := len(methods)
+	mu.Unlock()
+	if gotProbes != 1 {
+		t.Fatalf("expected cached v1 mode with 0 additional v2 probes, total probes=%d", gotProbes)
+	}
+	if gotMethods != 7 {
+		t.Fatalf("expected 7 total GET requests (1 traces + 1 v2 probe + 2 v1 pages + 1 payload + 2 v1 pages), got %d", gotMethods)
+	}
+}
+
+func TestLangfuseConnectorV2CursorAndFields(t *testing.T) {
+	pub, sec := lfTestKeys()
+	var mu sync.Mutex
+	var fieldRequests []string
+	var v1Calls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/traces":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"v1 traces removed"}`))
+		case "/api/public/observations":
+			mu.Lock()
+			v1Calls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/public/observations/obs-gen":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/public/v2/observations":
+			q := r.URL.Query()
+			fields := q.Get("fields")
+			mu.Lock()
+			fieldRequests = append(fieldRequests, fields)
+			mu.Unlock()
+
+			// V2 ListTraces fallback (no traceId, has trace_context).
+			if q.Get("traceId") == "" && strings.Contains(fields, "trace_context") {
+				if q.Get("fromStartTime") == "" {
+					t.Error("expected fromStartTime on v2 ListTraces fallback")
+				}
+				_, _ = w.Write([]byte(`{
+					"data": [
+						{
+							"id": "o-old-1",
+							"traceId": "tr-old",
+							"traceName": "old-workflow",
+							"name": "step-1",
+							"startTime": "2026-01-01T09:00:05Z",
+							"costDetails": {"total": 0.01}
+						},
+						{
+							"id": "o-old-2",
+							"traceId": "tr-old",
+							"name": "root-old",
+							"startTime": "2026-01-01T09:00:00Z",
+							"costDetails": {"input": 0.002, "output": 0.003}
+						},
+						{
+							"id": "o-new-1",
+							"traceId": "tr-new",
+							"name": "root-new",
+							"startTime": "2026-01-02T12:00:00Z",
+							"costDetails": {"total": 0.05}
+						},
+						{
+							"id": "o-new-2",
+							"traceId": "tr-new",
+							"parentObservationId": "o-new-1",
+							"name": "child-new",
+							"startTime": "2026-01-02T12:00:01Z",
+							"level": "ERROR",
+							"costDetails": {"input": 0.01, "output": 0.02}
+						},
+						{
+							"id": "o-mid-1",
+							"traceId": "tr-mid",
+							"traceName": "mid-run",
+							"name": "mid-step",
+							"startTime": "2026-01-02T06:00:00Z",
+							"costDetails": {"total": 0.02}
+						}
+					]
+				}`))
+				return
+			}
+
+			// V2 FetchPayload fallback (filter by id + io field group).
+			if q.Get("filter") != "" {
+				if fields != "core,io,metadata" {
+					t.Errorf("expected fields=core,io,metadata for payload fallback, got %q", fields)
+				}
+				if q.Get("limit") != "1" || q.Get("traceId") != "tr-v2" {
+					t.Errorf("unexpected payload fallback params: %s", r.URL.RawQuery)
+				}
+				var filters []lfV2Filter
+				if err := json.Unmarshal([]byte(q.Get("filter")), &filters); err != nil || len(filters) != 1 || filters[0].Column != "id" || filters[0].Value != "obs-gen" {
+					t.Errorf("unexpected v2 filter: %q", q.Get("filter"))
+				}
+				_, _ = w.Write([]byte(`{
+					"data": [{
+						"id": "obs-gen",
+						"traceId": "tr-v2",
+						"input": {"messages": ["hello"]},
+						"output": "world",
+						"metadata": {"provider": "anthropic"}
+					}]
+				}`))
+				return
+			}
+
+			// V2 FetchHeaders must never request the io field group.
+			for _, f := range strings.Split(fields, ",") {
+				if strings.TrimSpace(f) == "io" {
+					t.Errorf("FetchHeaders must not request io field group, got %q", fields)
+				}
+			}
+			// Simulate first call rejecting metadata with HTTP 400 to exercise retry without metadata.
+			if strings.Contains(fields, "metadata") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"unsupported field group metadata"}`))
+				return
+			}
+			cursor := q.Get("cursor")
+			if cursor == "" {
+				_, _ = w.Write([]byte(`{
+					"data": [
+						{
+							"id": "obs-gen",
+							"traceId": "tr-v2",
+							"type": "GENERATION",
+							"name": "call-claude",
+							"providedModelName": "claude-3-7-sonnet",
+							"model": "internal-model-id",
+							"startTime": "2026-01-02T10:00:00Z",
+							"endTime": "2026-01-02T10:00:01Z",
+							"costDetails": {"total": 0.025},
+							"usageDetails": {"input": 500, "output": 100}
+						},
+						{
+							"id": "obs-agent",
+							"traceId": "tr-v2",
+							"type": "AGENT",
+							"name": "planner",
+							"startTime": "2026-01-02T10:00:01Z",
+							"endTime": "2026-01-02T10:00:02Z",
+							"costDetails": {"input": 0.004, "output": 0.006}
+						},
+						{
+							"id": "obs-tool",
+							"traceId": "tr-v2",
+							"type": "TOOL",
+							"name": "web_search",
+							"startTime": "2026-01-02T10:00:02Z",
+							"endTime": "2026-01-02T10:00:03Z"
+						}
+					],
+					"meta": {"cursor": "cur-page-2"}
+				}`))
+				return
+			}
+			if cursor == "cur-page-2" {
+				_, _ = w.Write([]byte(`{
+					"data": [
+						{
+							"id": "obs-chain",
+							"traceId": "tr-v2",
+							"type": "CHAIN",
+							"name": "rag-pipe",
+							"startTime": "2026-01-02T10:00:03Z",
+							"endTime": "2026-01-02T10:00:04Z"
+						},
+						{
+							"id": "obs-wf",
+							"traceId": "tr-v2",
+							"type": "WORKFLOW",
+							"name": "orchestrator",
+							"startTime": "2026-01-02T10:00:04Z",
+							"endTime": "2026-01-02T10:00:05Z"
+						},
+						{
+							"id": "obs-ret",
+							"traceId": "tr-v2",
+							"type": "RETRIEVER",
+							"name": "vector-lookup",
+							"startTime": "2026-01-02T10:00:05Z",
+							"endTime": "2026-01-02T10:00:06Z"
+						},
+						{
+							"id": "obs-emb",
+							"traceId": "tr-v2",
+							"type": "EMBEDDING",
+							"name": "embed-query",
+							"startTime": "2026-01-02T10:00:06Z",
+							"endTime": "2026-01-02T10:00:07Z"
+						},
+						{
+							"id": "obs-span",
+							"traceId": "tr-v2",
+							"type": "SPAN",
+							"name": "sub-agent-step",
+							"startTime": "2026-01-02T10:00:07Z",
+							"endTime": "2026-01-02T10:00:08Z"
+						}
+					],
+					"meta": {"cursor": ""}
+				}`))
+				return
+			}
+			t.Errorf("unexpected cursor %q", cursor)
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. V2 cursor pagination, HTTP 400 retry without metadata, v2 fields & kinds.
+	headers, err := conn.FetchHeaders(ctx, "tr-v2")
+	if err != nil {
+		t.Fatalf("FetchHeaders v2: %v", err)
+	}
+	if v1Calls != 0 {
+		t.Fatalf("expected 0 v1 calls, got %d", v1Calls)
+	}
+	if len(headers) != 8 {
+		t.Fatalf("expected 8 headers across 2 cursor pages, got %d", len(headers))
+	}
+	if headers[0].Model != "claude-3-7-sonnet" || headers[0].Kind != model.SpanKindLLM || math.Abs(headers[0].CostUSD-0.025) > 1e-9 {
+		t.Fatalf("unexpected generation header: %+v", headers[0])
+	}
+	if headers[1].Kind != model.SpanKindAgent || math.Abs(headers[1].CostUSD-0.01) > 1e-9 {
+		t.Fatalf("unexpected agent header: %+v", headers[1])
+	}
+	wantKinds := []model.SpanKind{
+		model.SpanKindLLM,
+		model.SpanKindAgent,
+		model.SpanKindTool,
+		model.SpanKindWorkflow,
+		model.SpanKindWorkflow,
+		model.SpanKindRetrieval,
+		model.SpanKindRetrieval,
+		model.SpanKindAgent,
+	}
+	for i, want := range wantKinds {
+		if headers[i].Kind != want {
+			t.Fatalf("header[%d] (%s): expected kind %s, got %s", i, headers[i].SpanID, want, headers[i].Kind)
+		}
+	}
+
+	// 2. V2-only ListTraces fallback: newest-first, earliest startTime, traceName/root name, summed cost, limit truncation.
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	traces, err := conn.ListTraces(ctx, ListOptions{Limit: 2, Since: since})
+	if err != nil {
+		t.Fatalf("ListTraces v2 fallback: %v", err)
+	}
+	if len(traces) != 2 {
+		t.Fatalf("expected 2 traces after limit truncation, got %d", len(traces))
+	}
+	if traces[0].TraceID != "tr-new" || traces[0].Name != "root-new" || traces[0].SpanCount != 2 || traces[0].ErrorCount != 1 || math.Abs(traces[0].CostUSD-0.08) > 1e-9 {
+		t.Fatalf("unexpected newest trace: %+v", traces[0])
+	}
+	if traces[1].TraceID != "tr-mid" || traces[1].Name != "mid-run" || traces[1].SpanCount != 1 {
+		t.Fatalf("unexpected second trace: %+v", traces[1])
+	}
+
+	// 3. V2-only FetchPayload fallback.
+	payload, err := conn.FetchPayload(ctx, model.PayloadRef{TraceID: "tr-v2", SpanID: "obs-gen"})
+	if err != nil {
+		t.Fatalf("FetchPayload v2 fallback: %v", err)
+	}
+	if payload.SpanID != "obs-gen" || !strings.Contains(payload.Input, "hello") || payload.Output != "world" || payload.Metadata["provider"] != "anthropic" {
+		t.Fatalf("unexpected v2 payload: %+v", payload)
+	}
+}
+
+func TestLangfuseConnectorLargePageAndExplicitSizeError(t *testing.T) {
+	pub, sec := lfTestKeys()
+
+	// Build a valid ~20 MiB v1 observation page with large input payloads that streaming discards.
+	const obsCount = 20
+	blob := strings.Repeat("x", 1<<20)
+	var sb strings.Builder
+	sb.Grow((obsCount + 1) << 20)
+	sb.WriteString(`{"data":[`)
+	for i := 0; i < obsCount; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"id":"obs-%d","traceId":"tr-big","type":"GENERATION","name":"gen-%d","model":"gpt-4o","startTime":"2026-01-02T10:00:%02dZ","endTime":"2026-01-02T10:00:%02dZ","input":"%s","output":"ok"}`,
+			i, i, i, i+1, blob)
+	}
+	sb.WriteString(`],"meta":{"page":1,"limit":100,"totalItems":20,"totalPages":1}}`)
+	largePage := []byte(sb.String())
+	if len(largePage) < 20<<20 {
+		t.Fatalf("expected test page >= 20 MiB, got %d bytes", len(largePage))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/v2/observations":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/public/observations":
+			_, _ = w.Write(largePage)
+		case "/api/public/observations/obs-big":
+			_, _ = w.Write([]byte(`{"id":"obs-big","input":"` + strings.Repeat("y", 80<<10) + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Default 128 MiB limit must stream-decode the 20 MiB page cleanly.
+	connDefault, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector default: %v", err)
+	}
+	headers, err := connDefault.FetchHeaders(context.Background(), "tr-big")
+	if err != nil {
+		t.Fatalf("expected 20 MiB v1 page to succeed, got: %v", err)
+	}
+	if len(headers) != obsCount {
+		t.Fatalf("expected %d headers, got %d", obsCount, len(headers))
+	}
+	if headers[0].Payload.InputBytes != int64(len(blob)+2) {
+		t.Fatalf("expected InputBytes=%d, got %d", len(blob)+2, headers[0].Payload.InputBytes)
+	}
+
+	// Custom 64 KiB limit must return explicit ErrResponseTooLarge and never "unexpected end of JSON input".
+	connSmall, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:      srv.URL,
+		PublicKey:    pub,
+		SecretKey:    sec,
+		HTTPClient:   srv.Client(),
+		MaxBodyBytes: 64 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector small: %v", err)
+	}
+	_, err = connSmall.FetchHeaders(context.Background(), "tr-big")
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge from FetchHeaders, got %v", err)
+	}
+	if strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("error must not mask size limit as JSON truncation: %v", err)
+	}
+
+	_, err = connSmall.FetchPayload(context.Background(), model.PayloadRef{SpanID: "obs-big"})
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge from FetchPayload, got %v", err)
+	}
+	if strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("error must not mask size limit as JSON truncation: %v", err)
+	}
+}
+
+func TestLangfuseConnectorConcurrentPaginationAndCancel(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalPages = 12
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var retried429 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/api/public/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		traceID := r.URL.Query().Get("traceId")
+
+		// Exercise bounded 429 retry once on page 2.
+		if traceID == "tr-12" && page == 2 && !retried429.Swap(true) {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"rate limited"}`))
+			return
+		}
+
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		if traceID == "tr-cancel" && page >= 2 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+
+		// Reverse-stagger delays so later pages finish before earlier ones.
+		if page > 1 {
+			time.Sleep(time.Duration(totalPages-page+1) * 2 * time.Millisecond)
+		}
+		fmt.Fprintf(w, `{"data":[{"id":"p-%02d","traceId":"%s","type":"TOOL","name":"step-%02d","startTime":"2026-01-02T10:%02d:00Z","endTime":"2026-01-02T10:%02d:01Z"}],"meta":{"page":%d,"limit":100,"totalItems":%d,"totalPages":%d}}`,
+			page, traceID, page, page, page, page, totalPages, totalPages)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-12")
+	if err != nil {
+		t.Fatalf("FetchHeaders 12 pages: %v", err)
+	}
+	if len(headers) != totalPages {
+		t.Fatalf("expected %d headers, got %d", totalPages, len(headers))
+	}
+	for i := 0; i < totalPages; i++ {
+		wantID := fmt.Sprintf("p-%02d", i+1)
+		if headers[i].SpanID != wantID {
+			t.Fatalf("out-of-order header at index %d: want %s, got %s", i, wantID, headers[i].SpanID)
+		}
+	}
+	if maxInFlight.Load() > lfMaxConcurrentPages {
+		t.Fatalf("concurrency exceeded bound %d: maxInFlight=%d", lfMaxConcurrentPages, maxInFlight.Load())
+	}
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = conn.FetchHeaders(cancelCtx, "tr-cancel")
+	if err == nil {
+		t.Fatal("expected error when context is canceled during concurrent pagination")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", err)
 	}
 }
 

@@ -39,7 +39,7 @@ func NewTempoConnector(cfg TempoConfig) (*TempoConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = NewSafeHTTPClient(30*time.Second, false)
+		client = NewSafeHTTPClient(60*time.Second, false)
 	}
 	return &TempoConnector{
 		baseURL: base,
@@ -562,7 +562,7 @@ func NewClickHouseConnector(cfg ClickHouseConfig) (*ClickHouseConnector, error) 
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = NewSafeHTTPClient(30*time.Second, false)
+		client = NewSafeHTTPClient(60*time.Second, false)
 	}
 	return &ClickHouseConnector{
 		baseURL:  base,

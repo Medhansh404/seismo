@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	lsDefaultBaseURL = "https://api.smith.langchain.com"
-	lsMaxBodyBytes   = 16 << 20
+	lsDefaultBaseURL      = "https://api.smith.langchain.com"
+	lsDefaultMaxBodyBytes = 128 << 20
 )
 
 var lsHeaderSelectFields = []string{
@@ -53,18 +53,20 @@ var lsListSelectFields = []string{
 
 // LangSmithConfig configures the read-only LangSmith REST connector.
 type LangSmithConfig struct {
-	BaseURL    string
-	APIKey     string
-	Project    string
-	HTTPClient *http.Client
+	BaseURL      string
+	APIKey       string
+	Project      string
+	HTTPClient   *http.Client
+	MaxBodyBytes int64
 }
 
 // LangSmithConnector executes read-only run queries and payload fetches against LangSmith.
 type LangSmithConnector struct {
-	baseURL string
-	apiKey  string
-	project string
-	client  *http.Client
+	baseURL      string
+	apiKey       string
+	project      string
+	client       *http.Client
+	maxBodyBytes int64
 }
 
 // NewLangSmithConnector validates cfg and returns a read-only LangSmith connector.
@@ -82,13 +84,18 @@ func NewLangSmithConnector(cfg LangSmithConfig) (*LangSmithConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = NewSafeHTTPClient(30*time.Second, false)
+		client = NewSafeHTTPClient(60*time.Second, false)
+	}
+	maxBodyBytes := cfg.MaxBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = lsDefaultMaxBodyBytes
 	}
 	return &LangSmithConnector{
-		baseURL: normalized,
-		apiKey:  cfg.APIKey,
-		project: strings.TrimSpace(cfg.Project),
-		client:  client,
+		baseURL:      normalized,
+		apiKey:       cfg.APIKey,
+		project:      strings.TrimSpace(cfg.Project),
+		client:       client,
+		maxBodyBytes: maxBodyBytes,
 	}, nil
 }
 
@@ -225,7 +232,11 @@ func (c *LangSmithConnector) lsDoJSON(ctx context.Context, method, path string, 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, lsMaxBodyBytes))
+	maxBytes := c.maxBodyBytes
+	if maxBytes <= 0 {
+		maxBytes = lsDefaultMaxBodyBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return fmt.Errorf("langsmith read response: %w", err)
 	}
@@ -235,6 +246,9 @@ func (c *LangSmithConnector) lsDoJSON(ctx context.Context, method, path string, 
 			msg = msg[:256]
 		}
 		return fmt.Errorf("langsmith HTTP %d: %s", resp.StatusCode, msg)
+	}
+	if int64(len(body)) > maxBytes {
+		return fmt.Errorf("langsmith response exceeded %d-byte limit: %w", maxBytes, ErrResponseTooLarge)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("langsmith decode response: %w", err)

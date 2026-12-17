@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -239,5 +240,36 @@ func TestLangSmithConnectorHTTPError(t *testing.T) {
 	}
 	if _, err := conn.FetchPayload(context.Background(), model.PayloadRef{}); err == nil {
 		t.Fatal("expected error for empty spanID")
+	}
+}
+
+func TestLangSmithConnectorOversizedResponseError(t *testing.T) {
+	oversizedBody := `{"runs":[{"id":"run-1","trace_id":"t-1","name":"` + strings.Repeat("x", 5000) + `"}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(oversizedBody))
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangSmithConnector(LangSmithConfig{
+		BaseURL:      srv.URL,
+		APIKey:       lsTestAPIKey(),
+		HTTPClient:   srv.Client(),
+		MaxBodyBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewLangSmithConnector: %v", err)
+	}
+
+	_, err = conn.FetchHeaders(context.Background(), "t-1")
+	if err == nil {
+		t.Fatal("expected error for oversized response")
+	}
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+	if strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("error must not report truncated JSON: %v", err)
 	}
 }

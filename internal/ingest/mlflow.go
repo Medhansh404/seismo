@@ -39,7 +39,7 @@ func NewMLflowConnector(cfg MLflowConfig) (*MLflowConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = NewSafeHTTPClient(30*time.Second, false)
+		client = NewSafeHTTPClient(60*time.Second, false)
 	}
 	return &MLflowConnector{
 		baseURL:      base,

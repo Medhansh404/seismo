@@ -424,7 +424,6 @@ func TestPhase1MissingRequiredFlagsReturnExit2(t *testing.T) {
 		{"sql", "--file", filepath.Clean(multidayFixture)},
 		{"sql", "--query", "SELECT * FROM spans"},
 		{"mcp", "--backend", "tempo"},
-		{"ui"},
 		{"ui", "--backend", "tempo"},
 	}
 
@@ -845,9 +844,9 @@ func TestPhase4UICommand(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_file_exit_2", func(t *testing.T) {
+	t.Run("mutually_exclusive_file_and_backend_exit_2", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := Run([]string{"ui"}, &stdout, &stderr)
+		code := Run([]string{"ui", "--file", path, "--backend", "langfuse"}, &stdout, &stderr)
 		if code != 2 {
 			t.Fatalf("exit code = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 		}
@@ -866,4 +865,33 @@ func TestPhase4UICommand(t *testing.T) {
 			t.Fatalf("expected refusal message on stderr")
 		}
 	})
+}
+
+func TestValidateBrowserURL(t *testing.T) {
+	valid := []string{
+		"http://127.0.0.1:8787/?token=abc",
+		"https://localhost:8443/path",
+	}
+	for _, raw := range valid {
+		if err := validateBrowserURL(raw); err != nil {
+			t.Errorf("validateBrowserURL(%q) unexpected error: %v", raw, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"http:///no-host",
+		"http://127.0.0.1:8787/\r\nInjected",
+		"http://127.0.0.1:8787/\x00bad",
+	}
+	for _, raw := range invalid {
+		if err := validateBrowserURL(raw); err == nil {
+			t.Errorf("validateBrowserURL(%q) = nil, want error", raw)
+		}
+		if err := openBrowser(raw); err == nil {
+			t.Errorf("openBrowser(%q) = nil, want error", raw)
+		}
+	}
 }

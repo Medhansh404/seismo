@@ -1,0 +1,593 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func synthCred(prefix, suffix string) string {
+	return prefix + "-" + strings.Repeat("x", 12) + "-" + suffix
+}
+
+func TestConfigStorePermissionsAndRoundTrip(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "seismo-cfg")
+	lfPub := synthCred("pub", "1001")
+	lfSec := synthCred("sec", "9001")
+	lsKey := synthCred("ls", "2002")
+	chPass := synthCred("pw", "5005")
+
+	sc := &SavedConnections{
+		ActiveBackend: "langfuse",
+		Langfuse: &SavedLangfuseConfig{
+			BaseURL:   "https://cloud.langfuse.com",
+			PublicKey: lfPub,
+			SecretKey: lfSec,
+		},
+		LangSmith: &SavedLangSmithConfig{
+			BaseURL: "https://api.smith.langchain.com",
+			APIKey:  lsKey,
+			Project: "prod-agents",
+		},
+		ClickHouse: &SavedClickHouseConfig{
+			BaseURL:  "http://127.0.0.1:8123",
+			Database: "telemetry",
+			Table:    "otel_traces",
+			User:     "readonly",
+			Password: chPass,
+		},
+	}
+
+	if err := SaveConnections(dir, sc); err != nil {
+		t.Fatalf("SaveConnections: %v", err)
+	}
+
+	path := filepath.Join(dir, connectionsFileName)
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat dir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("dir perm = %o, want 0700", perm)
+		}
+		fileInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat file: %v", err)
+		}
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file perm = %o, want 0600", perm)
+		}
+	}
+
+	loaded, err := LoadSavedConnections(dir)
+	if err != nil {
+		t.Fatalf("LoadSavedConnections: %v", err)
+	}
+	if loaded.ActiveBackend != "langfuse" || loaded.Langfuse == nil || loaded.Langfuse.SecretKey != lfSec {
+		t.Fatalf("loaded langfuse mismatch: %+v", loaded.Langfuse)
+	}
+	if loaded.LangSmith == nil || loaded.LangSmith.Project != "prod-agents" {
+		t.Fatalf("loaded langsmith mismatch: %+v", loaded.LangSmith)
+	}
+
+	summaries := loaded.Summaries()
+	rawSummaries, _ := json.Marshal(summaries)
+	for _, secret := range []string{lfSec, lsKey, chPass} {
+		if strings.Contains(string(rawSummaries), secret) {
+			t.Fatalf("Summaries leaked secret %q", secret)
+		}
+	}
+	if len(summaries) != 3 {
+		t.Fatalf("len(summaries) = %d, want 3", len(summaries))
+	}
+
+	conn, base, hint, err := BuildConnectorFromSaved(loaded, "")
+	if err != nil {
+		t.Fatalf("BuildConnectorFromSaved: %v", err)
+	}
+	if conn.Name() != "langfuse" || base != "https://cloud.langfuse.com" || hint != "****1001" {
+		t.Fatalf("unexpected hydrated connector: name=%q base=%q hint=%q", conn.Name(), base, hint)
+	}
+
+	if err := DeleteSavedBackend(dir, "langfuse"); err != nil {
+		t.Fatalf("DeleteSavedBackend langfuse: %v", err)
+	}
+	afterDel, err := LoadSavedConnections(dir)
+	if err != nil {
+		t.Fatalf("LoadSavedConnections after delete: %v", err)
+	}
+	if afterDel.Langfuse != nil || afterDel.ActiveBackend != "langsmith" {
+		t.Fatalf("expected langfuse deleted and active fallback to langsmith, got %+v", afterDel)
+	}
+
+	if err := DeleteSavedBackend(dir, "all"); err != nil {
+		t.Fatalf("DeleteSavedBackend all: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected connections file removed when empty, err=%v", err)
+	}
+}
+
+func newMockBackendsServer(t *testing.T, expectedLFPub, expectedLFSec, expectedLSKey, expectedMLTok, expectedTempoTok, expectedCHUser, expectedCHPass string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/public/traces":
+			u, p, ok := r.BasicAuth()
+			if !ok || u != expectedLFPub || p != expectedLFSec {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"id":"tr-lf-1","name":"langfuse-agent","timestamp":"2026-03-10T10:00:00Z","observations":["obs-1"],"totalCost":0.12}]}`))
+
+		case r.URL.Path == "/api/public/observations":
+			_, _ = w.Write([]byte(`{"data":[{"id":"obs-1","traceId":"tr-lf-1","name":"planner_llm","type":"GENERATION","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:02Z","model":"gpt-4o","usage":{"input":100,"output":50},"calculatedTotalCost":0.01}],"meta":{"totalPages":1}}`))
+
+		case r.URL.Path == "/api/public/observations/obs-1":
+			_, _ = w.Write([]byte(`{"id":"obs-1","input":"email user@example.com","output":"done"}`))
+
+		case r.URL.Path == "/api/v1/runs/query":
+			if r.Header.Get("x-api-key") != expectedLSKey {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"runs":[{"id":"run-1","trace_id":"tr-ls-1","name":"ls_agent","run_type":"chain","start_time":"2026-03-10T10:00:00Z","end_time":"2026-03-10T10:00:03Z","prompt_tokens":80,"completion_tokens":20,"total_cost":0.02}]}`))
+
+		case r.URL.Path == "/api/2.0/mlflow/traces":
+			if r.Header.Get("Authorization") != "Bearer "+expectedMLTok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"traces":[{"request_id":"tr-mlf-1","timestamp_ms":1773136800000,"execution_time_ms":1200,"status":"OK"}]}`))
+
+		case r.URL.Path == "/api/search":
+			if r.Header.Get("Authorization") != "Bearer "+expectedTempoTok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"traces":[{"traceID":"tr-tempo-1","rootServiceName":"agent-svc","rootTraceName":"run_agent","startTimeUnixNano":"1773136800000000000"}]}`))
+
+		case r.URL.Path == "/" && r.URL.Query().Get("readonly") == "1":
+			u, p, ok := r.BasicAuth()
+			if !ok || u != expectedCHUser || p != expectedCHPass {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte("{\"TraceId\":\"tr-ch-1\",\"Name\":\"ch_agent\",\"StartTime\":\"2026-03-10 10:00:00\",\"SpanCount\":4,\"ErrorCount\":0}\n"))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestInAppConnectAllFiveBackendsAndSecurity(t *testing.T) {
+	lfPub := synthCred("pub", "4411")
+	lfSec := synthCred("sec", "8899")
+	lsKey := synthCred("ls", "3322")
+	mlTok := synthCred("ml", "5544")
+	tpTok := synthCred("tp", "6677")
+	chUser := "ch_reader"
+	chPass := synthCred("ch", "7788")
+
+	mock := newMockBackendsServer(t, lfPub, lfSec, lsKey, mlTok, tpTok, chUser, chPass)
+	defer mock.Close()
+
+	cfgDir := filepath.Join(t.TempDir(), "seismo")
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	authedReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:8787"+path, rdr)
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Auth guard: missing token must return 401.
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/connect", bytes.NewReader([]byte(`{"backend":"langfuse"}`)))
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /api/connect status = %d, want 401", unauthRec.Code)
+	}
+
+	// Origin guard: cross-origin POST must return 403.
+	badOriginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/connect", bytes.NewReader([]byte(`{"backend":"langfuse"}`)))
+	badOriginReq.Header.Set("Origin", "https://evil.example")
+	badOriginReq.Header.Set("X-Seismo-Token", srv.Token())
+	badOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("bad origin /api/connect status = %d, want 403", badOriginRec.Code)
+	}
+
+	// Initial connection state: disconnected, no trace.
+	initRec := authedReq(http.MethodGet, "/api/connection", nil)
+	if initRec.Code != http.StatusOK || initRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("initial /api/connection code=%d cc=%q", initRec.Code, initRec.Header().Get("Cache-Control"))
+	}
+	var initState connectionResponse
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initState); err != nil {
+		t.Fatalf("decode initial connection: %v", err)
+	}
+	if initState.Connected || initState.HasTrace {
+		t.Fatalf("expected disconnected/no-trace initially: %+v", initState)
+	}
+
+	cases := []struct {
+		name      string
+		payload   connectRequest
+		secret    string
+		wantTrace string
+	}{
+		{
+			name: "langfuse",
+			payload: connectRequest{
+				Backend:   "langfuse",
+				BaseURL:   mock.URL,
+				PublicKey: lfPub,
+				SecretKey: lfSec,
+				Remember:  true,
+			},
+			secret:    lfSec,
+			wantTrace: "tr-lf-1",
+		},
+		{
+			name: "langsmith",
+			payload: connectRequest{
+				Backend: "langsmith",
+				BaseURL: mock.URL,
+				APIKey:  lsKey,
+				Project: "agents",
+			},
+			secret:    lsKey,
+			wantTrace: "tr-ls-1",
+		},
+		{
+			name: "mlflow",
+			payload: connectRequest{
+				Backend:      "mlflow",
+				BaseURL:      mock.URL,
+				Token:        mlTok,
+				ExperimentID: "7",
+			},
+			secret:    mlTok,
+			wantTrace: "tr-mlf-1",
+		},
+		{
+			name: "tempo",
+			payload: connectRequest{
+				Backend: "tempo",
+				BaseURL: mock.URL,
+				Token:   tpTok,
+			},
+			secret:    tpTok,
+			wantTrace: "tr-tempo-1",
+		},
+		{
+			name: "clickhouse",
+			payload: connectRequest{
+				Backend:  "clickhouse",
+				BaseURL:  mock.URL,
+				Database: "default",
+				Table:    "otel_traces",
+				User:     chUser,
+				Password: chPass,
+			},
+			secret:    chPass,
+			wantTrace: "tr-ch-1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := authedReq(http.MethodPost, "/api/connect", tc.payload)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("connect %s status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("expected Cache-Control: no-store")
+			}
+			if strings.Contains(rec.Body.String(), tc.secret) {
+				t.Fatalf("connect response leaked secret for %s", tc.name)
+			}
+			var resp connectionResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode connect response: %v", err)
+			}
+			if !resp.Connected || resp.Backend != tc.name || len(resp.Traces) == 0 || resp.Traces[0].TraceID != tc.wantTrace {
+				t.Fatalf("unexpected connect response for %s: %+v", tc.name, resp)
+			}
+		})
+	}
+
+	// Reconnect Langfuse using saved 0600 config with blank secret key.
+	reconnRec := authedReq(http.MethodPost, "/api/connect", connectRequest{
+		Backend: "langfuse",
+		BaseURL: mock.URL,
+	})
+	if reconnRec.Code != http.StatusOK {
+		t.Fatalf("saved langfuse reconnect status=%d body=%s", reconnRec.Code, reconnRec.Body.String())
+	}
+	if strings.Contains(reconnRec.Body.String(), lfSec) {
+		t.Fatalf("reconnect response leaked saved secret")
+	}
+
+	// Load trace headers from Langfuse and verify profile + lazy redacted slice.
+	loadRec := authedReq(http.MethodPost, "/api/traces/load", loadTraceRequest{TraceID: "tr-lf-1"})
+	if loadRec.Code != http.StatusOK {
+		t.Fatalf("load trace status=%d body=%s", loadRec.Code, loadRec.Body.String())
+	}
+	profRec := authedReq(http.MethodGet, "/api/profile", nil)
+	if profRec.Code != http.StatusOK || !strings.Contains(profRec.Body.String(), "tr-lf-1") {
+		t.Fatalf("profile after load failed: code=%d body=%s", profRec.Code, profRec.Body.String())
+	}
+	sliceRec := authedReq(http.MethodGet, "/api/slice?id=obs-1", nil)
+	if sliceRec.Code != http.StatusOK {
+		t.Fatalf("slice after load failed: code=%d body=%s", sliceRec.Code, sliceRec.Body.String())
+	}
+	if strings.Contains(sliceRec.Body.String(), "user@example.com") {
+		t.Fatalf("expected default PII redaction on fetched slice: %s", sliceRec.Body.String())
+	}
+
+	// Disconnect and forget saved credentials.
+	discRec := authedReq(http.MethodPost, "/api/disconnect", disconnectRequest{Forget: true, Backend: "langfuse"})
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("disconnect status=%d body=%s", discRec.Code, discRec.Body.String())
+	}
+	var discResp connectionResponse
+	if err := json.Unmarshal(discRec.Body.Bytes(), &discResp); err != nil {
+		t.Fatalf("decode disconnect response: %v", err)
+	}
+	if discResp.Connected || len(discResp.SavedBackends) != 0 {
+		t.Fatalf("expected disconnected with 0 saved backends, got %+v", discResp)
+	}
+}
+
+func TestSecurityHardening_Regressions(t *testing.T) {
+	cfgDir := filepath.Join(t.TempDir(), "seismo")
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Cross-port loopback Origin must be rejected with 403.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/connection", nil)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Origin", "http://127.0.0.1:9999")
+	req.Header.Set("X-Seismo-Token", srv.Token())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-port origin status = %d, want 403", rec.Code)
+	}
+
+	// Sec-Fetch-Site: cross-site must be rejected with 403; same-origin and none pass.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/connection", nil)
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("X-Seismo-Token", srv.Token())
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site cross-site status = %d, want 403", rec.Code)
+	}
+	for _, allowedSite := range []string{"same-origin", "Same-Origin", "none", "None"} {
+		req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/connection", nil)
+		req.Host = "127.0.0.1:8787"
+		req.Header.Set("Sec-Fetch-Site", allowedSite)
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Sec-Fetch-Site %q status = %d, want 200", allowedSite, rec.Code)
+		}
+	}
+
+	// Content-Type: text/plain must be rejected with 415 on JSON POST endpoints.
+	for _, ep := range []string{"/api/connect", "/api/sql", "/api/traces/load", "/api/disconnect"} {
+		req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+ep, bytes.NewReader([]byte(`{}`)))
+		req.Host = "127.0.0.1:8787"
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s with text/plain status = %d, want 415", ep, rec.Code)
+		}
+	}
+
+	// Token bootstrap redirect must set Cache-Control: no-store.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/?token="+srv.Token(), nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("/?token= status = %d, want 302", rec.Code)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("/?token= Cache-Control = %q, want no-store", cc)
+	}
+
+	// Saved Langfuse secret must NOT be reused when base_url changes (400 + 0 hits to second server).
+	lfPub := synthCred("pub", "1122")
+	lfSec := synthCred("sec", "3344")
+	firstSrv := newMockBackendsServer(t, lfPub, lfSec, "", "", "", "", "")
+	defer firstSrv.Close()
+
+	var secondHits atomic.Int32
+	secondSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secondHits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer secondSrv.Close()
+
+	postJSON := func(targetSrv *Server, path string, payload any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		r.Host = "127.0.0.1:8787"
+		r.Header.Set("Content-Type", "application/json")
+		if targetSrv.Token() != "" {
+			r.Header.Set("X-Seismo-Token", targetSrv.Token())
+		}
+		rr := httptest.NewRecorder()
+		targetSrv.Handler().ServeHTTP(rr, r)
+		return rr
+	}
+
+	rec = postJSON(srv, "/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   firstSrv.URL,
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+		Remember:  true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial remember langfuse status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(srv, "/api/connect", connectRequest{
+		Backend: "langfuse",
+		BaseURL: secondSrv.URL,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("changed base_url without creds status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := secondHits.Load(); got != 0 {
+		t.Fatalf("second server received %d hits, want 0", got)
+	}
+
+	// Query parameters in base_url must be rejected with 400.
+	rec = postJSON(srv, "/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   firstSrv.URL + "?foo=bar",
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("query base_url status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Link-local metadata IP base_url must be blocked (non-200).
+	rec = postJSON(srv, "/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   "http://169.254.169.254",
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+	})
+	if rec.Code != http.StatusBadGateway && rec.Code != http.StatusBadRequest {
+		t.Fatalf("metadata IP base_url status = %d, want 400 or 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(strings.ToLower(rec.Body.String()), "blocked") && !strings.Contains(strings.ToLower(rec.Body.String()), "disallowed") {
+		t.Fatalf("metadata IP error did not report blocked dial: %s", rec.Body.String())
+	}
+
+	// Shared/BehindProxy mode must reject remember:true and forget:true with 400 and hide saved_backends.
+	sharedSrv, err := New(Config{
+		Addr:        "127.0.0.1:0",
+		BehindProxy: true,
+		ConfigDir:   cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("New(BehindProxy): %v", err)
+	}
+	rec = postJSON(sharedSrv, "/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   firstSrv.URL,
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+		Remember:  true,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("BehindProxy remember:true status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec = postJSON(sharedSrv, "/api/disconnect", disconnectRequest{
+		Forget:  true,
+		Backend: "langfuse",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("BehindProxy forget:true status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/connection", nil)
+	req.Host = "127.0.0.1:8787"
+	rec = httptest.NewRecorder()
+	sharedSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("BehindProxy /api/connection status = %d, want 200", rec.Code)
+	}
+	var sharedSnap connectionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sharedSnap); err != nil {
+		t.Fatalf("decode shared snapshot: %v", err)
+	}
+	if len(sharedSnap.SavedBackends) != 0 {
+		t.Fatalf("BehindProxy exposed saved_backends: %+v", sharedSnap.SavedBackends)
+	}
+}
+
+func TestConfigStore_RejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on windows")
+	}
+	base := t.TempDir()
+	target := filepath.Join(base, "target.json")
+	if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	dir := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir cfg: %v", err)
+	}
+	linkPath := filepath.Join(dir, connectionsFileName)
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	if _, err := LoadSavedConnections(dir); err == nil {
+		t.Fatal("expected LoadSavedConnections to reject symlinked file")
+	}
+	if err := SaveConnections(dir, &SavedConnections{}); err == nil {
+		t.Fatal("expected SaveConnections to reject symlinked file")
+	}
+
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+	linkDir := filepath.Join(base, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := LoadSavedConnections(linkDir); err == nil {
+		t.Fatal("expected LoadSavedConnections to reject symlinked dir")
+	}
+	if err := SaveConnections(linkDir, &SavedConnections{}); err == nil {
+		t.Fatal("expected SaveConnections to reject symlinked dir")
+	}
+}

@@ -114,6 +114,18 @@ const state = {
   pinnedCards: loadPinnedCards(),
   theme: loadTheme(),
   bannerTimer: null,
+  connection: {
+    connected: false,
+    backend: '',
+    base_url: '',
+    account_hint: '',
+    saved_backends: [],
+    has_trace: false,
+    trace_id: '',
+  },
+  connectBackend: 'langfuse',
+  remoteTraces: [],
+  remoteTracesFilter: '',
 };
 
 const dom = {};
@@ -1634,11 +1646,319 @@ async function uploadTraceFile(file) {
     state.activeEpisodeId = null;
     state.flameMode = 'time';
     state.flameModeUserSet = false;
+    state.connection.has_trace = (summary.span_count || 0) > 0;
+    closeConnectModal();
     closeInspector();
     await loadAll();
     showBanner(`Loaded ${file.name} (${summary.span_count || 0} spans)`);
   } catch (err) {
     showBanner(`Upload failed: ${err.message}`, true);
+  }
+}
+
+const BACKEND_DEFAULTS = {
+  langfuse: { label: 'Langfuse', url: 'https://cloud.langfuse.com', placeholder: 'https://cloud.langfuse.com' },
+  langsmith: { label: 'LangSmith', url: 'https://api.smith.langchain.com', placeholder: 'https://api.smith.langchain.com' },
+  mlflow: { label: 'MLflow', url: '', placeholder: 'http://127.0.0.1:5000' },
+  tempo: { label: 'Tempo', url: '', placeholder: 'http://127.0.0.1:3200' },
+  clickhouse: { label: 'ClickHouse', url: '', placeholder: 'http://127.0.0.1:8123' },
+};
+
+function openConnectModal() {
+  if (!dom.connectModal) return;
+  dom.connectModal.classList.remove('hidden');
+  renderConnectState();
+}
+
+function closeConnectModal() {
+  clearConnectSecretInputs();
+  if (!dom.connectModal) return;
+  dom.connectModal.classList.add('hidden');
+}
+
+function setConnectError(msg) {
+  if (!dom.connectError) return;
+  if (!msg) {
+    dom.connectError.textContent = '';
+    dom.connectError.classList.add('hidden');
+    return;
+  }
+  dom.connectError.textContent = msg;
+  dom.connectError.classList.remove('hidden');
+}
+
+function clearConnectSecretInputs() {
+  for (const id of ['conn-secret-key', 'conn-api-key', 'conn-mlflow-token', 'conn-tempo-token', 'conn-password']) {
+    const input = $(id);
+    if (input) input.value = '';
+  }
+}
+
+function findSavedBackend(name) {
+  return (state.connection.saved_backends || []).find((s) => s.backend === name) || null;
+}
+
+function selectConnectBackend(name) {
+  if (!BACKEND_DEFAULTS[name]) return;
+  clearConnectSecretInputs();
+  state.connectBackend = name;
+  setConnectError('');
+  renderConnectForm();
+}
+
+function renderConnectState() {
+  const conn = state.connection;
+  if (dom.connectDot) {
+    dom.connectDot.classList.toggle('connected', Boolean(conn.connected));
+  }
+  if (dom.connectBtnLabel) {
+    const info = BACKEND_DEFAULTS[conn.backend];
+    dom.connectBtnLabel.textContent = conn.connected && info ? info.label : 'Connect';
+  }
+  if (dom.connectStatusBar) {
+    dom.connectStatusBar.classList.toggle('hidden', !conn.connected);
+  }
+  if (conn.connected) {
+    const info = BACKEND_DEFAULTS[conn.backend];
+    if (dom.connectActiveBackend) dom.connectActiveBackend.textContent = info ? info.label : conn.backend;
+    if (dom.connectActiveUrl) dom.connectActiveUrl.textContent = conn.base_url || '';
+    if (dom.connectActiveHint) {
+      dom.connectActiveHint.textContent = conn.account_hint || '';
+      dom.connectActiveHint.classList.toggle('hidden', !conn.account_hint);
+    }
+  }
+  if (dom.tracePickerSection) {
+    dom.tracePickerSection.classList.toggle('hidden', !conn.connected);
+  }
+  renderConnectForm();
+  renderTracePicker();
+}
+
+function normalizeConnectURL(raw) {
+  return String(raw || '').trim().replace(/\/+$/, '');
+}
+
+function updateConnectSavedHint() {
+  if (!dom.connSavedHint || !dom.connSavedHintText) return;
+  const b = state.connectBackend;
+  const defaults = BACKEND_DEFAULTS[b] || BACKEND_DEFAULTS.langfuse;
+  const saved = findSavedBackend(b);
+  const currentURL = normalizeConnectURL(dom.connUrl?.value);
+  const savedURL = normalizeConnectURL(saved?.base_url);
+  if (saved && currentURL === savedURL) {
+    const hintPart = saved.account_hint ? ` (${saved.account_hint})` : '';
+    dom.connSavedHintText.textContent = `Saved ${defaults.label} credentials on disk${hintPart} — leave secret blank to reuse.`;
+    dom.connSavedHint.classList.remove('hidden');
+  } else {
+    dom.connSavedHint.classList.add('hidden');
+  }
+}
+
+function renderConnectForm() {
+  const b = state.connectBackend;
+  const defaults = BACKEND_DEFAULTS[b] || BACKEND_DEFAULTS.langfuse;
+  const saved = findSavedBackend(b);
+
+  if (dom.connectBackendTabs) {
+    dom.connectBackendTabs.querySelectorAll('[data-connect-backend]').forEach((btn) => {
+      const name = btn.dataset.connectBackend;
+      btn.classList.toggle('active', name === b);
+      btn.classList.toggle('has-saved', Boolean(findSavedBackend(name)));
+    });
+  }
+
+  document.querySelectorAll('#connect-form [data-backends]').forEach((field) => {
+    const allowed = (field.dataset.backends || '').split(',');
+    const visible = allowed.includes(b);
+    field.classList.toggle('hidden', !visible);
+    field.querySelectorAll('input').forEach((i) => {
+      i.disabled = !visible;
+    });
+  });
+
+  if (dom.connUrl) {
+    dom.connUrl.placeholder = defaults.placeholder;
+    dom.connUrl.value = saved?.base_url || (state.connection.backend === b && state.connection.base_url) || defaults.url || '';
+  }
+  if (dom.connProject && b === 'langsmith') dom.connProject.value = saved?.project || '';
+  if (dom.connExperiment && b === 'mlflow') dom.connExperiment.value = saved?.experiment_id || '';
+  if (dom.connDatabase && b === 'clickhouse') dom.connDatabase.value = saved?.database || 'default';
+  if (dom.connTable && b === 'clickhouse') dom.connTable.value = saved?.table || 'otel_traces';
+  if (dom.connUser && b === 'clickhouse') dom.connUser.value = saved?.user || '';
+
+  updateConnectSavedHint();
+}
+
+async function fetchConnectionState() {
+  try {
+    const data = await apiFetch('/api/connection');
+    state.connection = data;
+    if (data.connected && data.backend && BACKEND_DEFAULTS[data.backend]) {
+      state.connectBackend = data.backend;
+    } else if (!data.connected && data.saved_backends?.length > 0 && BACKEND_DEFAULTS[data.saved_backends[0].backend]) {
+      state.connectBackend = data.saved_backends[0].backend;
+    }
+    renderConnectState();
+    return data;
+  } catch (_) {
+    return state.connection;
+  }
+}
+
+async function submitConnect(e) {
+  e.preventDefault();
+  setConnectError('');
+  const b = state.connectBackend;
+  const payload = {
+    backend: b,
+    base_url: (dom.connUrl?.value || '').trim(),
+    remember: Boolean(dom.connRemember?.checked),
+  };
+  if (b === 'langfuse') {
+    payload.public_key = ($('conn-public-key')?.value || '').trim();
+    payload.secret_key = ($('conn-secret-key')?.value || '').trim();
+  } else if (b === 'langsmith') {
+    payload.api_key = ($('conn-api-key')?.value || '').trim();
+    payload.project = (dom.connProject?.value || '').trim();
+  } else if (b === 'mlflow') {
+    payload.token = ($('conn-mlflow-token')?.value || '').trim();
+    payload.experiment_id = (dom.connExperiment?.value || '').trim();
+  } else if (b === 'tempo') {
+    payload.token = ($('conn-tempo-token')?.value || '').trim();
+  } else if (b === 'clickhouse') {
+    payload.database = (dom.connDatabase?.value || '').trim();
+    payload.table = (dom.connTable?.value || '').trim();
+    payload.user = (dom.connUser?.value || '').trim();
+    payload.password = ($('conn-password')?.value || '').trim();
+  }
+
+  if (dom.connectSubmit) {
+    dom.connectSubmit.disabled = true;
+    dom.connectSubmit.textContent = 'Connecting…';
+  }
+  try {
+    const res = await apiFetch('/api/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    clearConnectSecretInputs();
+    state.connection = res;
+    state.remoteTraces = Array.isArray(res.traces) ? res.traces : [];
+    renderConnectState();
+    showBanner(`Connected to ${BACKEND_DEFAULTS[b]?.label || b} (${state.remoteTraces.length} recent traces)`);
+  } catch (err) {
+    setConnectError(err.message || 'Connection failed');
+  } finally {
+    if (dom.connectSubmit) {
+      dom.connectSubmit.disabled = false;
+      dom.connectSubmit.textContent = 'Connect & List Traces';
+    }
+  }
+}
+
+async function refreshRemoteTraces() {
+  if (!state.connection.connected) return;
+  setConnectError('');
+  if (dom.connectRefreshBtn) dom.connectRefreshBtn.disabled = true;
+  try {
+    const res = await apiFetch('/api/traces?limit=25');
+    state.remoteTraces = Array.isArray(res.traces) ? res.traces : [];
+    renderTracePicker();
+  } catch (err) {
+    setConnectError(`Could not refresh traces: ${err.message}`);
+  } finally {
+    if (dom.connectRefreshBtn) dom.connectRefreshBtn.disabled = false;
+  }
+}
+
+function renderTracePicker() {
+  if (!dom.tracePickerList) return;
+  const q = (state.remoteTracesFilter || '').trim().toLowerCase();
+  const rows = (state.remoteTraces || []).filter((t) => {
+    if (!q) return true;
+    return String(t.trace_id || '').toLowerCase().includes(q) || String(t.name || '').toLowerCase().includes(q);
+  });
+
+  if (rows.length === 0) {
+    const empty = el('div', 'trace-picker-empty', q ? 'No matching traces.' : 'No recent traces returned — paste a Trace ID above to load directly.');
+    dom.tracePickerList.replaceChildren(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const t of rows) {
+    const btn = el('button', 'trace-picker-row');
+    btn.type = 'button';
+    const main = el('div', 'trace-picker-main');
+    main.appendChild(el('span', 'trace-picker-name', t.name || t.trace_id));
+    main.appendChild(el('span', 'trace-picker-id', t.trace_id));
+    const meta = el('div', 'trace-picker-meta');
+    if (t.span_count > 0) meta.appendChild(el('span', '', `${t.span_count} spans`));
+    if (t.cost_usd > 0) meta.appendChild(el('span', '', formatUSD(t.cost_usd)));
+    if (t.start_time) meta.appendChild(el('span', '', new Date(t.start_time).toLocaleString()));
+    btn.append(main, meta);
+    btn.addEventListener('click', () => loadRemoteTrace(t.trace_id));
+    frag.appendChild(btn);
+  }
+  dom.tracePickerList.replaceChildren(frag);
+}
+
+async function loadRemoteTrace(traceId) {
+  const id = String(traceId || '').trim();
+  if (!id) {
+    setConnectError('Enter a trace ID to load.');
+    return;
+  }
+  setConnectError('');
+  if (dom.traceIdLoadBtn) {
+    dom.traceIdLoadBtn.disabled = true;
+    dom.traceIdLoadBtn.textContent = 'Loading…';
+  }
+  try {
+    const summary = await apiFetch('/api/traces/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trace_id: id }),
+    });
+    state.activeEpisodeId = null;
+    state.flameMode = 'time';
+    state.flameModeUserSet = false;
+    state.flameLoaded = false;
+    state.flameLoadedKey = null;
+    state.flowLoadedKey = null;
+    state.connection.has_trace = (summary.span_count || 0) > 0;
+    state.connection.trace_id = id;
+    closeConnectModal();
+    closeInspector();
+    await loadAll();
+    showBanner(`Loaded trace ${id} (${summary.span_count || 0} spans)`);
+  } catch (err) {
+    setConnectError(`Failed to load trace ${id}: ${err.message}`);
+  } finally {
+    if (dom.traceIdLoadBtn) {
+      dom.traceIdLoadBtn.disabled = false;
+      dom.traceIdLoadBtn.textContent = 'Load Trace';
+    }
+  }
+}
+
+async function disconnectBackend(forget, backend) {
+  setConnectError('');
+  try {
+    const res = await apiFetch('/api/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forget: Boolean(forget), backend: backend || '' }),
+    });
+    state.connection = res;
+    if (!res.connected) {
+      state.remoteTraces = [];
+    }
+    renderConnectState();
+    showBanner(forget ? 'Disconnected and removed saved credentials.' : 'Disconnected from backend.');
+  } catch (err) {
+    setConnectError(err.message || 'Disconnect failed');
   }
 }
 
@@ -1723,6 +2043,69 @@ function bindEvents() {
     });
   }
 
+  if (dom.connectBtn) {
+    dom.connectBtn.addEventListener('click', () => {
+      openConnectModal();
+      if (state.connection.connected && state.remoteTraces.length === 0) {
+        refreshRemoteTraces();
+      }
+    });
+  }
+  if (dom.connectClose) {
+    dom.connectClose.addEventListener('click', () => closeConnectModal());
+  }
+  if (dom.connectModal) {
+    dom.connectModal.addEventListener('click', (e) => {
+      if (e.target === dom.connectModal && state.connection.has_trace) {
+        closeConnectModal();
+      }
+    });
+  }
+  if (dom.connectBackendTabs) {
+    dom.connectBackendTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-connect-backend]');
+      if (btn) selectConnectBackend(btn.dataset.connectBackend);
+    });
+  }
+  if (dom.connectForm) {
+    dom.connectForm.addEventListener('submit', submitConnect);
+  }
+  if (dom.connUrl) {
+    dom.connUrl.addEventListener('input', updateConnectSavedHint);
+  }
+  if (dom.connectRefreshBtn) {
+    dom.connectRefreshBtn.addEventListener('click', () => refreshRemoteTraces());
+  }
+  if (dom.connectDisconnectBtn) {
+    dom.connectDisconnectBtn.addEventListener('click', () => disconnectBackend(false, state.connection.backend));
+  }
+  if (dom.connectForgetBtn) {
+    dom.connectForgetBtn.addEventListener('click', () => disconnectBackend(true, state.connection.backend));
+  }
+  if (dom.connSavedForgetBtn) {
+    dom.connSavedForgetBtn.addEventListener('click', () => disconnectBackend(true, state.connectBackend));
+  }
+  if (dom.traceIdLoadBtn) {
+    dom.traceIdLoadBtn.addEventListener('click', () => loadRemoteTrace(dom.traceIdInput?.value));
+  }
+  if (dom.traceIdInput) {
+    dom.traceIdInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        loadRemoteTrace(dom.traceIdInput.value);
+      }
+    });
+  }
+  if (dom.traceFilterInput) {
+    dom.traceFilterInput.addEventListener('input', () => {
+      state.remoteTracesFilter = dom.traceFilterInput.value;
+      renderTracePicker();
+    });
+  }
+  if (dom.connectUploadBtn && dom.uploadInput) {
+    dom.connectUploadBtn.addEventListener('click', () => dom.uploadInput.click());
+  }
+
   if (dom.uploadBtn && dom.uploadInput) {
     dom.uploadBtn.addEventListener('click', () => dom.uploadInput.click());
     dom.uploadInput.addEventListener('change', () => {
@@ -1750,6 +2133,10 @@ function bindEvents() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (dom.connectModal && !dom.connectModal.classList.contains('hidden') && state.connection.has_trace) {
+        closeConnectModal();
+        return;
+      }
       closeInspector();
       return;
     }
@@ -1771,6 +2158,38 @@ function bindEvents() {
 function cacheDom() {
   dom.traceBadge = $('trace-badge');
   dom.kpiBar = $('kpi-bar');
+  dom.connectBtn = $('connect-btn');
+  dom.connectDot = $('connect-dot');
+  dom.connectBtnLabel = $('connect-btn-label');
+  dom.connectModal = $('connect-modal');
+  dom.connectClose = $('connect-close');
+  dom.connectStatusBar = $('connect-status-bar');
+  dom.connectActiveBackend = $('connect-active-backend');
+  dom.connectActiveUrl = $('connect-active-url');
+  dom.connectActiveHint = $('connect-active-hint');
+  dom.connectRefreshBtn = $('connect-refresh-btn');
+  dom.connectDisconnectBtn = $('connect-disconnect-btn');
+  dom.connectForgetBtn = $('connect-forget-btn');
+  dom.connectBackendTabs = $('connect-backend-tabs');
+  dom.connectForm = $('connect-form');
+  dom.connUrl = $('conn-url');
+  dom.connProject = $('conn-project');
+  dom.connExperiment = $('conn-experiment');
+  dom.connDatabase = $('conn-database');
+  dom.connTable = $('conn-table');
+  dom.connUser = $('conn-user');
+  dom.connRemember = $('conn-remember');
+  dom.connSavedHint = $('conn-saved-hint');
+  dom.connSavedHintText = $('conn-saved-hint-text');
+  dom.connSavedForgetBtn = $('conn-saved-forget-btn');
+  dom.connectSubmit = $('connect-submit');
+  dom.connectError = $('connect-error');
+  dom.tracePickerSection = $('trace-picker-section');
+  dom.traceIdInput = $('trace-id-input');
+  dom.traceIdLoadBtn = $('trace-id-load-btn');
+  dom.traceFilterInput = $('trace-filter-input');
+  dom.tracePickerList = $('trace-picker-list');
+  dom.connectUploadBtn = $('connect-upload-btn');
   dom.uploadBtn = $('upload-btn');
   dom.uploadInput = $('upload-input');
   dom.themeToggle = $('theme-toggle');
@@ -1822,14 +2241,23 @@ function cacheDom() {
   dom.statusBanner = $('status-banner');
 }
 
-function init() {
+async function init() {
   cacheDom();
   applyTheme(state.theme);
   renderSQLPresets();
   setSQLResultsVisible(false);
   bindEvents();
   setActiveTab('overview');
-  loadAll();
+  const conn = await fetchConnectionState();
+  if (conn.has_trace) {
+    loadAll();
+  } else {
+    if (dom.traceBadge) dom.traceBadge.textContent = 'No trace loaded';
+    openConnectModal();
+    if (conn.connected) {
+      refreshRemoteTraces();
+    }
+  }
 }
 
 if (document.readyState === 'loading') {

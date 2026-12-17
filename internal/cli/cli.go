@@ -901,17 +901,18 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runUI(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo ui (--file <path> | --backend <name> --trace <id>) [--url <url>] [--addr 127.0.0.1:8787] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m]"
+	const usage = "Usage: seismo ui [--file <path> | --backend <name> [--trace <id>]] [--url <url>] [--addr 127.0.0.1:8787] [--open] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m]"
 	fs := flag.NewFlagSet("seismo ui", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local JSONL trace file")
 	backend := fs.String("backend", "", "External backend: langfuse|langsmith|mlflow|tempo|clickhouse")
-	traceID := fs.String("trace", "", "Trace ID (required with --backend)")
+	traceID := fs.String("trace", "", "Optional trace ID to load immediately with --backend")
 	baseURL := fs.String("url", "", "Backend base URL")
 	project := fs.String("project", "", "Project name (LangSmith)")
 	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
 	database := fs.String("database", "", "Database name (ClickHouse)")
 	table := fs.String("table", "", "Table name (ClickHouse)")
 	addr := fs.String("addr", "127.0.0.1:8787", "Listen address (loopback by default)")
+	openUI := fs.Bool("open", false, "Open the profiler UI in the default browser")
 	authToken := fs.String("auth-token", "", "Bearer/session auth token")
 	behindProxy := fs.Bool("behind-proxy", false, "Acknowledge reverse-proxy auth for non-loopback binds")
 	allowedHost := fs.String("allowed-host", "", "Additional allowed Host header behind reverse proxy")
@@ -923,17 +924,14 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 
 	hasFile := strings.TrimSpace(*filePath) != ""
 	hasBackend := strings.TrimSpace(*backend) != ""
-	if hasFile == hasBackend {
-		fmt.Fprintf(stderr, "seismo ui: exactly one of --file or --backend is required\n%s\n", usage)
-		return 2
-	}
-	if hasBackend && strings.TrimSpace(*traceID) == "" {
-		fmt.Fprintf(stderr, "seismo ui: --trace is required with --backend\n%s\n", usage)
+	if hasFile && hasBackend {
+		fmt.Fprintf(stderr, "seismo ui: --file and --backend cannot be used together\n%s\n", usage)
 		return 2
 	}
 
 	var trace *profiler.Trace
 	var conn ingest.Connector
+	var connBaseURL, connHint string
 	var err error
 	if hasFile {
 		trace, err = profiler.LoadFile(*filePath)
@@ -941,36 +939,51 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
 			return 1
 		}
-	} else {
+	} else if hasBackend {
 		conn, err = buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
 		if err != nil {
 			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
 			return 2
 		}
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		headers, herr := conn.FetchHeaders(fetchCtx, *traceID)
-		if herr != nil {
-			fmt.Fprintf(stderr, "seismo ui: %v\n", herr)
-			return 1
+		connBaseURL, connHint = connectorMetaFromEnv(*backend, *baseURL)
+		if tid := strings.TrimSpace(*traceID); tid != "" {
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			headers, herr := conn.FetchHeaders(fetchCtx, tid)
+			if herr != nil {
+				fmt.Fprintf(stderr, "seismo ui: %v\n", herr)
+				return 1
+			}
+			trace, err = profiler.NewTrace(tid, conn.Name(), headers)
+			if err != nil {
+				fmt.Fprintf(stderr, "seismo ui: %v\n", err)
+				return 1
+			}
 		}
-		trace, err = profiler.NewTrace(*traceID, conn.Name(), headers)
-		if err != nil {
-			fmt.Fprintf(stderr, "seismo ui: %v\n", err)
-			return 1
-		}
+	} else if !*behindProxy && ingest.IsLoopbackAddr(*addr) {
+		conn, connBaseURL, connHint = autoHydrateConnector()
 	}
 
 	srv, err := server.New(server.Config{
-		Addr:          *addr,
-		Trace:         trace,
-		TraceFile:     strings.TrimSpace(*filePath),
-		Connector:     conn,
-		TraceID:       strings.TrimSpace(*traceID),
-		AuthToken:     *authToken,
-		BehindProxy:   *behindProxy,
-		AllowedHost:   *allowedHost,
-		IdleThreshold: *idleThreshold,
+		Addr:             *addr,
+		Trace:            trace,
+		TraceFile:        strings.TrimSpace(*filePath),
+		Connector:        conn,
+		ConnectorBaseURL: connBaseURL,
+		ConnectorHint:    connHint,
+		TraceID:          strings.TrimSpace(*traceID),
+		AuthToken:        *authToken,
+		BehindProxy:      *behindProxy,
+		AllowedHost:      *allowedHost,
+		IdleThreshold:    *idleThreshold,
+		OnReady: func(launchURL string) {
+			fmt.Fprintf(stdout, "seismo ui listening at %s\n", launchURL)
+			if *openUI {
+				if err := openBrowser(launchURL); err != nil {
+					fmt.Fprintf(stderr, "seismo ui: could not open browser: %v\n", err)
+				}
+			}
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "seismo ui: %v\n", err)
@@ -980,12 +993,71 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(stdout, "seismo ui listening at %s\n", srv.LaunchURL())
 	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "seismo ui: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func connectorMetaFromEnv(backend, baseURL string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "langfuse":
+		return firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL"), "https://cloud.langfuse.com"), server.MaskKeyHint(os.Getenv("LANGFUSE_PUBLIC_KEY"))
+	case "langsmith":
+		return firstNonEmpty(baseURL, os.Getenv("LANGSMITH_ENDPOINT"), "https://api.smith.langchain.com"), server.MaskKeyHint(os.Getenv("LANGSMITH_API_KEY"))
+	case "mlflow":
+		return firstNonEmpty(baseURL, os.Getenv("MLFLOW_TRACKING_URI")), server.MaskKeyHint(os.Getenv("MLFLOW_TRACKING_TOKEN"))
+	case "tempo":
+		return firstNonEmpty(baseURL, os.Getenv("TEMPO_URL")), server.MaskKeyHint(os.Getenv("TEMPO_TOKEN"))
+	case "clickhouse":
+		hint := strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+		if hint == "" {
+			hint = server.MaskKeyHint(os.Getenv("CLICKHOUSE_PASSWORD"))
+		}
+		return firstNonEmpty(baseURL, os.Getenv("CLICKHOUSE_URL")), hint
+	default:
+		return strings.TrimSpace(baseURL), ""
+	}
+}
+
+func autoHydrateConnector() (ingest.Connector, string, string) {
+	switch {
+	case strings.TrimSpace(os.Getenv("LANGFUSE_PUBLIC_KEY")) != "" && strings.TrimSpace(os.Getenv("LANGFUSE_SECRET_KEY")) != "":
+		if conn, err := buildConnector("langfuse", "", "", "", "", ""); err == nil {
+			base, hint := connectorMetaFromEnv("langfuse", "")
+			return conn, base, hint
+		}
+	case strings.TrimSpace(os.Getenv("LANGSMITH_API_KEY")) != "":
+		if conn, err := buildConnector("langsmith", "", "", "", "", ""); err == nil {
+			base, hint := connectorMetaFromEnv("langsmith", "")
+			return conn, base, hint
+		}
+	case strings.TrimSpace(os.Getenv("MLFLOW_TRACKING_URI")) != "":
+		if conn, err := buildConnector("mlflow", "", "", "", "", ""); err == nil {
+			base, hint := connectorMetaFromEnv("mlflow", "")
+			return conn, base, hint
+		}
+	case strings.TrimSpace(os.Getenv("TEMPO_URL")) != "":
+		if conn, err := buildConnector("tempo", "", "", "", "", ""); err == nil {
+			base, hint := connectorMetaFromEnv("tempo", "")
+			return conn, base, hint
+		}
+	case strings.TrimSpace(os.Getenv("CLICKHOUSE_URL")) != "":
+		if conn, err := buildConnector("clickhouse", "", "", "", "", ""); err == nil {
+			base, hint := connectorMetaFromEnv("clickhouse", "")
+			return conn, base, hint
+		}
+	}
+	saved, err := server.LoadSavedConnections("")
+	if err != nil {
+		return nil, "", ""
+	}
+	conn, base, hint, err := server.BuildConnectorFromSaved(saved, "")
+	if err != nil {
+		return nil, "", ""
+	}
+	return conn, base, hint
 }
 
 func buildConnector(backend, baseURL, project, experiment, database, table string) (ingest.Connector, error) {

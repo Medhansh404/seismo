@@ -21,6 +21,10 @@
     <div id="kpi-bar" class="kpi-bar" aria-label="Trace KPIs"></div>
 
     <div class="topbar-actions">
+      <button type="button" id="connect-btn" class="btn btn-subtle" title="Connect to Langfuse, LangSmith, MLflow, Tempo, or ClickHouse">
+        <span id="connect-dot" class="status-dot" aria-hidden="true"></span>
+        <span id="connect-btn-label">Connect</span>
+      </button>
       <button type="button" id="upload-btn" class="btn btn-subtle" title="Load JSONL trace file">
         Upload JSONL
       </button>
@@ -266,6 +270,130 @@
       <pre id="slice-output" class="slice-output"></pre>
     </div>
   </aside>
+
+  <div id="connect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="connect-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <span class="section-eyebrow">Read-Only Backend Connection</span>
+          <h2 id="connect-modal-title" class="modal-title">Connect Observability Source</h2>
+        </div>
+        <button type="button" id="connect-close" class="btn btn-icon" aria-label="Close connect dialog" title="Close (Esc)">×</button>
+      </div>
+
+      <div id="connect-status-bar" class="connect-status-bar hidden">
+        <div class="connect-status-info">
+          <span class="status-dot connected" aria-hidden="true"></span>
+          <strong id="connect-active-backend"></strong>
+          <span id="connect-active-url" class="muted-hint"></span>
+          <span id="connect-active-hint" class="mono-pill"></span>
+        </div>
+        <div class="connect-status-actions">
+          <button type="button" id="connect-refresh-btn" class="btn btn-subtle">Refresh Traces</button>
+          <button type="button" id="connect-disconnect-btn" class="btn btn-subtle">Disconnect</button>
+          <button type="button" id="connect-forget-btn" class="btn btn-subtle">Forget Saved</button>
+        </div>
+      </div>
+
+      <div id="connect-backend-tabs" class="connect-tabs" role="tablist" aria-label="Observability backends">
+        <button type="button" class="seg-btn active" role="tab" data-connect-backend="langfuse">Langfuse</button>
+        <button type="button" class="seg-btn" role="tab" data-connect-backend="langsmith">LangSmith</button>
+        <button type="button" class="seg-btn" role="tab" data-connect-backend="mlflow">MLflow</button>
+        <button type="button" class="seg-btn" role="tab" data-connect-backend="tempo">Tempo</button>
+        <button type="button" class="seg-btn" role="tab" data-connect-backend="clickhouse">ClickHouse</button>
+      </div>
+
+      <form id="connect-form" class="connect-form" autocomplete="off">
+        <div id="conn-saved-hint" class="saved-hint hidden">
+          <span id="conn-saved-hint-text"></span>
+          <button type="button" id="conn-saved-forget-btn" class="link-btn">Forget</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="form-field form-field-full">
+            <span class="form-label">Base URL</span>
+            <input type="url" id="conn-url" class="text-input" placeholder="https://cloud.langfuse.com">
+          </label>
+
+          <label class="form-field" data-backends="langfuse">
+            <span class="form-label">Public Key</span>
+            <input type="text" id="conn-public-key" class="text-input" placeholder="Langfuse public key">
+          </label>
+          <label class="form-field" data-backends="langfuse">
+            <span class="form-label">Secret Key</span>
+            <input type="password" id="conn-secret-key" class="text-input" autocomplete="new-password" placeholder="Langfuse secret key">
+          </label>
+
+          <label class="form-field" data-backends="langsmith">
+            <span class="form-label">API Key</span>
+            <input type="password" id="conn-api-key" class="text-input" autocomplete="new-password" placeholder="LangSmith API key">
+          </label>
+          <label class="form-field" data-backends="langsmith">
+            <span class="form-label">Project (optional)</span>
+            <input type="text" id="conn-project" class="text-input" placeholder="default">
+          </label>
+
+          <label class="form-field" data-backends="mlflow">
+            <span class="form-label">Bearer Token (optional)</span>
+            <input type="password" id="conn-mlflow-token" class="text-input" autocomplete="new-password" placeholder="Optional tracking token">
+          </label>
+          <label class="form-field" data-backends="mlflow">
+            <span class="form-label">Experiment ID (optional)</span>
+            <input type="text" id="conn-experiment" class="text-input" placeholder="0">
+          </label>
+
+          <label class="form-field form-field-full" data-backends="tempo">
+            <span class="form-label">Bearer Token (optional)</span>
+            <input type="password" id="conn-tempo-token" class="text-input" autocomplete="new-password" placeholder="Optional Grafana/Tempo token">
+          </label>
+
+          <label class="form-field" data-backends="clickhouse">
+            <span class="form-label">Database</span>
+            <input type="text" id="conn-database" class="text-input" placeholder="default">
+          </label>
+          <label class="form-field" data-backends="clickhouse">
+            <span class="form-label">Table</span>
+            <input type="text" id="conn-table" class="text-input" placeholder="otel_traces">
+          </label>
+          <label class="form-field" data-backends="clickhouse">
+            <span class="form-label">User (optional)</span>
+            <input type="text" id="conn-user" class="text-input" placeholder="default">
+          </label>
+          <label class="form-field" data-backends="clickhouse">
+            <span class="form-label">Password (optional)</span>
+            <input type="password" id="conn-password" class="text-input" autocomplete="new-password" placeholder="Optional password">
+          </label>
+        </div>
+
+        <div class="connect-form-footer">
+          <label class="checkbox-label">
+            <input type="checkbox" id="conn-remember">
+            <span>Remember on this machine (0600 file; unchecked = RAM only)</span>
+          </label>
+          <button type="submit" id="connect-submit" class="btn btn-primary">Connect &amp; List Traces</button>
+        </div>
+
+        <div id="connect-error" class="connect-error hidden" role="alert"></div>
+      </form>
+
+      <section id="trace-picker-section" class="trace-picker hidden" aria-label="Recent Traces">
+        <div class="trace-picker-header">
+          <h3 class="panel-title">Recent Traces</h3>
+          <div class="trace-id-row">
+            <input type="text" id="trace-id-input" class="text-input text-input-sm" placeholder="Or paste a trace ID…">
+            <button type="button" id="trace-id-load-btn" class="btn btn-primary">Load Trace</button>
+          </div>
+        </div>
+        <input type="search" id="trace-filter-input" class="text-input text-input-sm" placeholder="Filter recent traces by name or ID…">
+        <div id="trace-picker-list" class="trace-picker-list"></div>
+      </section>
+
+      <div class="modal-footer">
+        <span class="muted-hint">Credentials stay in this local 127.0.0.1 process — never sent to third parties or stored in browser storage.</span>
+        <button type="button" id="connect-upload-btn" class="btn btn-subtle">Open Local JSONL…</button>
+      </div>
+    </div>
+  </div>
 
   <div id="canvas-tooltip" class="tooltip hidden" role="tooltip"></div>
 

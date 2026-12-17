@@ -39,7 +39,7 @@ func NewMLflowConnector(cfg MLflowConfig) (*MLflowConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30*time.Second, false)
 	}
 	return &MLflowConnector{
 		baseURL:      base,
@@ -255,15 +255,11 @@ func mlfSpanToHeader(traceID string, sp mlfSpan) model.SpanHeader {
 }
 
 func mlfNormalizeBaseURL(raw string) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return "", errors.New("mlflow: base_url is required")
+	normalized, err := ValidateBaseURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("mlflow: %w", err)
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("mlflow: invalid base_url %q", raw)
-	}
-	return trimmed, nil
+	return normalized, nil
 }
 
 func mlfSpanID(sp mlfSpan) string {

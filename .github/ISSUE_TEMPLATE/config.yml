@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ideas & Pilot Feedback (GitHub Discussions)
+    url: https://github.com/Medhansh404/seismo/discussions
+    about: Share ideas, real-world agent trace challenges, backend requests, or pilot feedback.
+  - name: Security Vulnerability Report
+    url: https://github.com/Medhansh404/seismo/blob/develop/SECURITY.md
+    about: Please report security issues privately following SECURITY.md instead of opening a public issue.

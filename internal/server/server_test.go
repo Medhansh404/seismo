@@ -60,6 +60,9 @@ func doReq(srv *Server, method, target, host, origin, token string, body []byte)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if method == http.MethodPost && len(body) > 0 && target != "/api/upload" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	return rec

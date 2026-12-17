@@ -76,16 +76,16 @@ func NewLangSmithConnector(cfg LangSmithConfig) (*LangSmithConnector, error) {
 	if baseURL == "" {
 		baseURL = lsDefaultBaseURL
 	}
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid langsmith base URL: %q", cfg.BaseURL)
+	normalized, err := ValidateBaseURL(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid langsmith base URL: %w", err)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30*time.Second, false)
 	}
 	return &LangSmithConnector{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL: normalized,
 		apiKey:  cfg.APIKey,
 		project: strings.TrimSpace(cfg.Project),
 		client:  client,

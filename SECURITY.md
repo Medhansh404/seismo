@@ -22,6 +22,7 @@ Trace telemetry presents unique risks compared to traditional APM spans:
 - **Header-First, ephemeral RAM-first cache:** Trace headers are cached in memory by default with no unencrypted trace dumps written to disk. Opt-in disk caches enforce TTL expiration and `0600` file permissions.
 - **Default-on outbound redaction:** Zoom 3 payload slices pass through the outbound secret/PII redactor by default before being emitted to CLI stdout, MCP responses, or UI views. Disabling redaction requires an explicit opt-out flag (`--no-redact`).
 - **Read-only upstream API scopes:** External connectors only issue read-only queries against upstream observability backends and never mutate remote traces or datasets. Upstream credentials are read from environment variables or OS credential stores and are never logged or echoed.
+- **Ephemeral UI backend credentials:** In-app UI backend credentials are RAM-only by default; optional `0600` local persistence is disabled in `--behind-proxy` or non-loopback mode, and secrets are never echoed back to the browser.
 
 ## Supported Versions
 

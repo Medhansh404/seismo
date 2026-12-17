@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -40,15 +41,19 @@ const (
 
 // Config configures the loopback-guarded HTTP UI server and JSON API.
 type Config struct {
-	Addr          string
-	Trace         *profiler.Trace
-	TraceFile     string
-	Connector     ingest.Connector
-	TraceID       string
-	AuthToken     string
-	BehindProxy   bool
-	AllowedHost   string
-	IdleThreshold time.Duration
+	Addr             string
+	Trace            *profiler.Trace
+	TraceFile        string
+	Connector        ingest.Connector
+	ConnectorBaseURL string
+	ConnectorHint    string
+	ConfigDir        string
+	TraceID          string
+	AuthToken        string
+	BehindProxy      bool
+	AllowedHost      string
+	IdleThreshold    time.Duration
+	OnReady          func(launchURL string)
 }
 
 // Server serves the embedded web UI and read-only profiling API.
@@ -58,13 +63,18 @@ type Server struct {
 	behindProxy   bool
 	allowedHost   string
 	idleThreshold time.Duration
+	configDir     string
+	onReady       func(launchURL string)
 
-	mu        sync.RWMutex
-	trace     *profiler.Trace
-	traceFile string
-	connector ingest.Connector
-	traceID   string
-	traceRev  uint64
+	configMu    sync.Mutex
+	mu          sync.RWMutex
+	trace       *profiler.Trace
+	traceFile   string
+	connector   ingest.Connector
+	connBaseURL string
+	connHint    string
+	traceID     string
+	traceRev    uint64
 
 	cachedProfile     *profiler.ProfileReport
 	cachedProfileRev  uint64
@@ -140,9 +150,13 @@ func New(cfg Config) (*Server, error) {
 		behindProxy:   cfg.BehindProxy,
 		allowedHost:   strings.TrimSpace(cfg.AllowedHost),
 		idleThreshold: cfg.IdleThreshold,
+		configDir:     strings.TrimSpace(cfg.ConfigDir),
+		onReady:       cfg.OnReady,
 		trace:         tr,
 		traceFile:     traceFile,
 		connector:     cfg.Connector,
+		connBaseURL:   strings.TrimSpace(cfg.ConnectorBaseURL),
+		connHint:      strings.TrimSpace(cfg.ConnectorHint),
 		traceID:       traceID,
 		traceRev:      1,
 	}
@@ -172,6 +186,9 @@ func (s *Server) Start(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", s.addr, err)
+	}
+	if s.onReady != nil {
+		s.onReady(s.LaunchURL())
 	}
 	httpSrv := &http.Server{
 		Handler:           s.handler,
@@ -213,10 +230,19 @@ func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
 	mux.HandleFunc("/api/slice", s.handleSlice)
 	mux.HandleFunc("/api/sql", s.handleSQL)
 	mux.HandleFunc("/api/upload", s.handleUpload)
+	mux.HandleFunc("/api/connection", s.handleConnection)
+	mux.HandleFunc("/api/connect", s.handleConnect)
+	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
+	mux.HandleFunc("/api/traces", s.handleListTraces)
+	mux.HandleFunc("/api/traces/load", s.handleLoadTrace)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.Handle("/", staticHandler)
 
 	return s.securityMiddleware(s.gzipMiddleware(mux))
+}
+
+func (s *Server) isSharedMode() bool {
+	return s.behindProxy || !ingest.IsLoopbackAddr(s.addr)
 }
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
@@ -230,14 +256,19 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		if isAPI {
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isAllowedOrigin(origin) {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isAllowedOrigin(origin, r.Host) {
 				writeJSONError(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+			if fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); fetchSite != "" && !isAllowedFetchSite(fetchSite) {
+				writeJSONError(w, http.StatusForbidden, "forbidden fetch site")
 				return
 			}
 		}
 
 		if r.URL.Path == "/" && r.Method == http.MethodGet && s.token != "" {
 			if qtok := r.URL.Query().Get("token"); qtok != "" && tokensEqual(qtok, s.token) {
+				w.Header().Set("Cache-Control", "no-store")
 				http.SetCookie(w, &http.Cookie{
 					Name:     sessionCookieName,
 					Value:    s.token,
@@ -289,15 +320,23 @@ func (s *Server) isAllowedHost(rawHost string) bool {
 	return false
 }
 
-func (s *Server) isAllowedOrigin(rawOrigin string) bool {
+func (s *Server) isAllowedOrigin(rawOrigin, reqHost string) bool {
 	u, err := url.Parse(rawOrigin)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if !strings.EqualFold(u.Host, strings.TrimSpace(reqHost)) {
 		return false
 	}
 	return s.isAllowedHost(u.Host)
+}
+
+func isAllowedFetchSite(val string) bool {
+	return strings.EqualFold(val, "same-origin") || strings.EqualFold(val, "none")
 }
 
 func (s *Server) isAuthorized(r *http.Request) bool {
@@ -521,7 +560,7 @@ func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
 		if loaded, loadErr := ingest.LoadPayloadFromFile(traceFile, id); loadErr == nil {
 			raw = loaded
 		}
-	} else if conn != nil {
+	} else if conn != nil && (sp.Payload.Backend == "" || strings.EqualFold(sp.Payload.Backend, conn.Name())) {
 		ref := sp.Payload
 		if ref.SpanID == "" {
 			ref.SpanID = id
@@ -545,6 +584,9 @@ func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if !requireJSONContentType(w, r) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxSQLBodyBytes+1))
@@ -936,6 +978,20 @@ func tokensEqual(a, b string) bool {
 func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 	if r.Method != method {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return false
+	}
+	return true
+}
+
+func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return false
 	}
 	return true

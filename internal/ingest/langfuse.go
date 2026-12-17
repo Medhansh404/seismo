@@ -49,16 +49,16 @@ func NewLangfuseConnector(cfg LangfuseConfig) (*LangfuseConnector, error) {
 	if baseURL == "" {
 		baseURL = lfDefaultBaseURL
 	}
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid langfuse base URL: %q", cfg.BaseURL)
+	normalized, err := ValidateBaseURL(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid langfuse base URL: %w", err)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30*time.Second, false)
 	}
 	return &LangfuseConnector{
-		baseURL:   strings.TrimRight(baseURL, "/"),
+		baseURL:   normalized,
 		publicKey: cfg.PublicKey,
 		secretKey: cfg.SecretKey,
 		client:    client,

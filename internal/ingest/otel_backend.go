@@ -39,7 +39,7 @@ func NewTempoConnector(cfg TempoConfig) (*TempoConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30*time.Second, false)
 	}
 	return &TempoConnector{
 		baseURL: base,
@@ -400,15 +400,11 @@ func tempoJaegerStatus(attrs map[string]string) (model.SpanStatus, string) {
 }
 
 func tempoNormalizeBaseURL(raw string) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return "", errors.New("tempo: base_url is required")
+	normalized, err := ValidateBaseURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("tempo: %w", err)
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("tempo: invalid base_url %q", raw)
-	}
-	return trimmed, nil
+	return normalized, nil
 }
 
 func tempoParseNanos(raw json.RawMessage) time.Time {
@@ -566,7 +562,7 @@ func NewClickHouseConnector(cfg ClickHouseConfig) (*ClickHouseConnector, error) 
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30*time.Second, false)
 	}
 	return &ClickHouseConnector{
 		baseURL:  base,
@@ -786,15 +782,11 @@ func chValidateIdent(field, val string) error {
 }
 
 func chNormalizeBaseURL(raw string) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return "", errors.New("clickhouse: base_url is required")
+	normalized, err := ValidateBaseURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("clickhouse: %w", err)
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("clickhouse: invalid base_url %q", raw)
-	}
-	return trimmed, nil
+	return normalized, nil
 }
 
 func chParseTime(raw string) time.Time {

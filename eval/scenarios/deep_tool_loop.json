@@ -1,0 +1,16 @@
+{
+  "id": "deep_tool_loop",
+  "category": "loop_detection",
+  "title": "Runaway search_docs tool loop burning ~240k tokens",
+  "prompt": "Diagnose why trace eval-deep-loop consumed ~240k tokens without converging. Identify the exact span_id where the runaway loop begins, the episode_id, and the failure mode.",
+  "corpus_file": "eval/corpus/deep_tool_loop.jsonl",
+  "expected_span_id": "loop-010",
+  "expected_episode_id": "ep-1",
+  "expected_failure_mode": "loop_window",
+  "required_keywords": [
+    "loop",
+    "search_docs",
+    "loop-010"
+  ],
+  "max_acceptable_tokens": 1200
+}

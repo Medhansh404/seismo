@@ -78,7 +78,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability repor
 
 ## Quickstart
 
-Requires Go 1.25+ (standard library only in Phase 0).
+Requires Go 1.25+ (Go standard library only).
 
 ```bash
 # Run formatting, vet, tests, and build
@@ -87,22 +87,27 @@ make check
 # Run race-enabled tests with coverage
 make test-race
 
-# Run the CLI directly
-go run ./cmd/seismo version
-go run ./cmd/seismo version --json
-go run ./cmd/seismo help
+# Run Zoom 0 triage on a multi-day trace fixture
+go run ./cmd/seismo triage --file testdata/traces/multiday_agent.jsonl
+
+# Launch the loopback-only embedded Canvas profiler UI
+go run ./cmd/seismo ui --file testdata/traces/multiday_agent.jsonl
+
+# Run the Agent-Nativeness benchmark & ablation suite
+go run ./cmd/seismo eval list --scenarios eval/scenarios
+go run ./cmd/seismo eval run --scenarios eval/scenarios --mode offline
 ```
 
 ---
 
 ## Roadmap
 
-- **Phase 0 — OSS Bootstrap & Core Scaffold (Current):** Repository governance, ADRs, Header-First domain model, outbound PII/secret redactor, CLI skeleton, and CI/build tooling.
-- **Phase 1 — Ingestion & Storage:** Local OTLP (`http/protobuf` + `gRPC`) receiver, Header-First RAM-first store, and initial read-only external pull adapters (Langfuse, LangSmith, MLflow, OTel).
-- **Phase 2 — Deterministic Profiler Engine:** Idle-gap folding, Run MRI (Zoom 0), Episode segmentation & Compressed State-Transition Graph (Zoom 1), anomaly bookmarking, and bounded payload slicing (Zoom 3).
-- **Phase 3 — Dual CLI & `stdio` MCP Protocol:** Functional parity across CLI and token-budgeted MCP tools (`triage`, `profile`, `hotspots`, `errors`, `episodes`, `graph`, `diff`, `span`, `slice`, `sql`).
-- **Phase 4 — Embedded Local UI:** Single-binary `embed.FS` Canvas/WebGL UI served on `127.0.0.1` with dual-currency flamegraphs (Time <-> Tokens/Cost) and hardened distroless VPC container image.
-- **Phase 5 — Agent-Nativeness Benchmark (`eval/`):** Reproducible evaluation and ablation suite comparing tokens-to-diagnosis, turns-to-diagnosis, wall-time, and root-cause accuracy against raw backend MCPs.
+- [x] **Phase 0 — OSS Bootstrap & Core Scaffold (Complete):** Repository governance, ADRs, Header-First domain model, outbound PII/secret redactor, CLI skeleton, and CI/build tooling.
+- [x] **Phase 1 — Deterministic Profiler Engine (Complete):** Idle-gap folding, Run MRI (Zoom 0), Episode segmentation & Compressed State-Transition Graph (Zoom 1), anomaly bookmarking, hotspots, errors, diff, and span inspection.
+- [x] **Phase 2 — Ingestion & Bounded Payload Slicing (Complete):** Local loopback-guarded OTLP/HTTP receiver, Header-First RAM-first store, read-only external pull adapters (Langfuse, LangSmith, MLflow, Tempo, ClickHouse), and default-redacted Zoom 3 payload slicing.
+- [x] **Phase 3 — Dual CLI & `stdio` MCP Protocol (Complete):** Functional parity across CLI and token-budgeted `<1,000`-token `stdio` MCP tools (`triage`, `profile`, `hotspots`, `errors`, `episodes`, `graph`, `diff`, `span`, `slice`, `sql`).
+- [x] **Phase 4 — Embedded Local UI & Hardened Container (Complete):** Single-binary `embed.FS` Canvas UI served on `127.0.0.1` with session-token + anti-DNS-rebinding guards, dual-currency flamegraphs (Time <-> Tokens/Cost), and hardened distroless VPC container image.
+- [x] **Phase 5 — Agent-Nativeness Benchmark (`eval/`) (Complete):** Reproducible offline + live multi-provider (`openai`, `anthropic`, `gemini`) evaluation and ablation suite (`seismo eval`) comparing tokens-to-diagnosis, turns-to-diagnosis, schema overhead, root-cause accuracy, and Agent-Nativeness Score (`ANS`) against raw backend MCPs.
 
 ---
 

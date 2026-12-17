@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/Medhansh404/seismo/internal/eval"
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
@@ -70,6 +71,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runMCP(rest, stdin, stdout, stderr)
 	case "ui":
 		return runUI(rest, stdout, stderr)
+	case "eval":
+		return runEval(rest, stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "seismo: unknown command %q\nRun 'seismo help' for usage.\n", cmd)
@@ -988,6 +991,227 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runEval(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo eval <list|run> [flags]"
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "seismo eval: subcommand required (list or run)\n%s\n", usage)
+		return 2
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprintln(stdout, usage)
+		fmt.Fprintln(stdout, "  list   List benchmark scenarios and ground-truth rubrics")
+		fmt.Fprintln(stdout, "  run    Run offline or live LLM ablation evaluation suite")
+		return 0
+	case "list":
+		return runEvalList(args[1:], stdout, stderr)
+	case "run":
+		return runEvalRun(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "seismo eval: unknown subcommand %q\n%s\n", args[0], usage)
+		return 2
+	}
+}
+
+func runEvalList(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo eval list [--scenarios eval/scenarios] [--json]"
+	fs := flag.NewFlagSet("seismo eval list", flag.ContinueOnError)
+	scenariosDir := fs.String("scenarios", "eval/scenarios", "Directory containing scenario JSON rubrics")
+	asJSON := fs.Bool("json", false, "Output scenarios as JSON")
+
+	if code, ok := parseFlags("eval list", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	scenarios, err := eval.LoadScenarios(*scenariosDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo eval list: %v\n", err)
+		return 1
+	}
+	if scenarios == nil {
+		scenarios = []eval.Scenario{}
+	}
+
+	if *asJSON {
+		if err := writeJSON(stdout, scenarios); err != nil {
+			fmt.Fprintf(stderr, "seismo eval list: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(scenarios) == 0 {
+		fmt.Fprintln(stdout, "No scenarios found.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tCATEGORY\tSPAN\tFAILURE_MODE\tMAX_TOKENS\tTITLE")
+	for _, s := range scenarios {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+			s.ID, s.Category, s.ExpectedSpanID, s.ExpectedFailureMode, s.MaxAcceptableTokens, s.Title)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runEvalRun(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: seismo eval run [--scenarios eval/scenarios] [--mode offline|live] [--configs all|...] [--profiles all|...] [--provider openai|anthropic|gemini] [--model ...] [--base-url ...] [--max-turns 6] [--out-md ...] [--out-json ...] [--json]"
+	fs := flag.NewFlagSet("seismo eval run", flag.ContinueOnError)
+	scenariosDir := fs.String("scenarios", "eval/scenarios", "Directory containing scenario JSON rubrics")
+	mode := fs.String("mode", "offline", "Evaluation mode: offline|live")
+	configsFlag := fs.String("configs", "all", "Tool configs: all or comma-separated names")
+	profilesFlag := fs.String("profiles", "all", "Offline agent profiles: all or comma-separated names")
+	provider := fs.String("provider", "", "Live LLM provider: openai|anthropic|gemini")
+	modelName := fs.String("model", "", "Live LLM model name")
+	baseURL := fs.String("base-url", "", "Optional live LLM API base URL")
+	maxTurns := fs.Int("max-turns", 6, "Maximum tool-calling turns per live scenario")
+	outMD := fs.String("out-md", "", "Write Markdown ablation report to path")
+	outJSON := fs.String("out-json", "", "Write JSON suite report to path")
+	asJSON := fs.Bool("json", false, "Output SuiteReport as JSON")
+
+	if code, ok := parseFlags("eval run", usage, fs, args, stdout, stderr); !ok {
+		return code
+	}
+
+	runMode := strings.ToLower(strings.TrimSpace(*mode))
+	if runMode != "offline" && runMode != "live" {
+		fmt.Fprintf(stderr, "seismo eval run: invalid --mode %q (expected offline|live)\n%s\n", *mode, usage)
+		return 2
+	}
+	if *maxTurns <= 0 {
+		fmt.Fprintf(stderr, "seismo eval run: --max-turns must be > 0\n%s\n", usage)
+		return 2
+	}
+
+	configs := parseCSVFlag(*configsFlag, eval.DefaultConfigs())
+	profiles := parseCSVFlag(*profilesFlag, eval.DefaultProfiles())
+
+	scenarios, err := eval.LoadScenarios(*scenariosDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo eval run: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var report *eval.SuiteReport
+	if runMode == "offline" {
+		report, err = eval.RunOfflineSuite(ctx, scenarios, configs, profiles)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo eval run: %v\n", err)
+			return 1
+		}
+	} else {
+		prov := strings.ToLower(strings.TrimSpace(*provider))
+		apiKey, envVar, err := liveProviderAPIKey(prov)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo eval run: %v\n%s\n", err, usage)
+			return 2
+		}
+		if strings.TrimSpace(*modelName) == "" {
+			fmt.Fprintf(stderr, "seismo eval run: --model is required in live mode\n%s\n", usage)
+			return 2
+		}
+		if apiKey == "" {
+			fmt.Fprintf(stderr, "seismo eval run: %s environment variable is required for provider %q\n", envVar, prov)
+			return 2
+		}
+
+		liveCfg := eval.LiveLLMConfig{
+			Provider: prov,
+			Model:    strings.TrimSpace(*modelName),
+			BaseURL:  strings.TrimSpace(*baseURL),
+			APIKey:   apiKey,
+			MaxTurns: *maxTurns,
+		}
+
+		results := make([]eval.RunResult, 0, len(configs)*len(scenarios))
+		for _, cfgName := range configs {
+			for _, s := range scenarios {
+				harness, herr := buildEvalHarness(s.CorpusFile, cfgName)
+				if herr != nil {
+					fmt.Fprintf(stderr, "seismo eval run: %v\n", herr)
+					return 1
+				}
+				res, rerr := eval.RunLiveScenario(ctx, s, harness, liveCfg)
+				if rerr != nil {
+					fmt.Fprintf(stderr, "seismo eval run: %v\n", rerr)
+					return 1
+				}
+				results = append(results, res)
+			}
+		}
+		report = &eval.SuiteReport{
+			GeneratedAt: time.Now().UTC(),
+			Mode:        fmt.Sprintf("live:%s/%s", prov, liveCfg.Model),
+			Results:     results,
+			Summary:     eval.AggregateSummary(results),
+		}
+	}
+
+	if strings.TrimSpace(*outMD) != "" || strings.TrimSpace(*outJSON) != "" {
+		if err := eval.WriteReportFiles(report, strings.TrimSpace(*outMD), strings.TrimSpace(*outJSON)); err != nil {
+			fmt.Fprintf(stderr, "seismo eval run: %v\n", err)
+			return 1
+		}
+	}
+
+	if *asJSON {
+		if err := writeJSON(stdout, report); err != nil {
+			fmt.Fprintf(stderr, "seismo eval run: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	out := eval.FormatMarkdownReport(report)
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	fmt.Fprint(stdout, out)
+	return 0
+}
+
+func parseCSVFlag(raw string, defaults []string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return defaults
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return defaults
+	}
+	return out
+}
+
+func liveProviderAPIKey(provider string) (string, string, error) {
+	switch provider {
+	case "openai":
+		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY")), "OPENAI_API_KEY", nil
+	case "anthropic":
+		return strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")), "ANTHROPIC_API_KEY", nil
+	case "gemini":
+		return strings.TrimSpace(os.Getenv("GEMINI_API_KEY")), "GEMINI_API_KEY", nil
+	default:
+		return "", "", fmt.Errorf("--provider must be one of openai|anthropic|gemini (got %q)", provider)
+	}
+}
+
+func buildEvalHarness(traceFile, cfgName string) (eval.ToolHarness, error) {
+	if cfgName == eval.ConfigRawBackendMCP {
+		return eval.NewRawBackendHarness(traceFile)
+	}
+	return eval.NewSeismoHarness(traceFile, cfgName)
+}
+
 func buildConnector(backend, baseURL, project, experiment, database, table string) (ingest.Connector, error) {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "langfuse":
@@ -1123,10 +1347,11 @@ Profiler & Analytical Commands (10 ADR-0004 verbs, support --json):
   slice      Zoom 3 bounded, default-redacted payload slice for a single span
   sql        Read-only analytical SELECT queries over span header metadata
 
-Ingestion, Agent Protocol & UI Commands:
+Ingestion, Agent Protocol, UI & Evaluation Commands:
   ingest     Read-only external pull connectors (pull) & loopback OTLP receiver (otlp)
   mcp        Zero-port stdio MCP server exposing all 10 progressive-zoom tools
   ui         Loopback-only embedded Canvas trace profiler UI
+  eval       Agent-Nativeness benchmark & ablation suite (list, run)
 
 Utility Commands:
   version    Print version and build metadata (supports --json)

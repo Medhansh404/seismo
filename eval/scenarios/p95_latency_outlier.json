@@ -1,0 +1,16 @@
+{
+  "id": "p95_latency_outlier",
+  "category": "latency_outlier",
+  "title": "Buried 24.8s P95 LLM latency outlier in parallel fan-out",
+  "prompt": "Diagnose why parallel multi-agent trace eval-p95-outlier stalled for over 24 seconds despite ~420ms median span latency. Identify the exact outlier span_id, episode_id, and failure mode.",
+  "corpus_file": "eval/corpus/p95_latency_outlier.jsonl",
+  "expected_span_id": "p95-044",
+  "expected_episode_id": "ep-1",
+  "expected_failure_mode": "p95_outlier",
+  "required_keywords": [
+    "p95-044",
+    "latency",
+    "outlier"
+  ],
+  "max_acceptable_tokens": 1200
+}

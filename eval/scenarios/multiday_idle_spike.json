@@ -1,0 +1,16 @@
+{
+  "id": "multiday_idle_spike",
+  "category": "long_horizon",
+  "title": "72-hour multi-episode cascading db_timeout root error",
+  "prompt": "Diagnose the root failure across the 72-hour, 5-episode trace eval-multiday-spike. Identify the first root error span_id (ignoring cascading parent wrappers), its episode_id, and the failure mode.",
+  "corpus_file": "eval/corpus/multiday_idle_spike.jsonl",
+  "expected_span_id": "md-092",
+  "expected_episode_id": "ep-4",
+  "expected_failure_mode": "first_root_error",
+  "required_keywords": [
+    "md-092",
+    "query_db",
+    "db_timeout"
+  ],
+  "max_acceptable_tokens": 1500
+}

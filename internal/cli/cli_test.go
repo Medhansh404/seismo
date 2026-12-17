@@ -69,38 +69,6 @@ func TestRunHelpVariants(t *testing.T) {
 	}
 }
 
-func TestRunPlannedSubcommands(t *testing.T) {
-	commands := []string{"ui"}
-
-	for _, cmd := range commands {
-		t.Run(cmd+"_plain", func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := Run([]string{cmd}, &stdout, &stderr)
-			if code != 0 {
-				t.Fatalf("%s exit code = %d, want 0 (stderr=%q)", cmd, code, stderr.String())
-			}
-			if !strings.Contains(stdout.String(), "Phase") {
-				t.Fatalf("%s stdout missing phase roadmap info: %q", cmd, stdout.String())
-			}
-		})
-
-		t.Run(cmd+"_json", func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := Run([]string{cmd, "--json"}, &stdout, &stderr)
-			if code != 0 {
-				t.Fatalf("%s --json exit code = %d, want 0 (stderr=%q)", cmd, code, stderr.String())
-			}
-			var resp stubCommand
-			if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
-				t.Fatalf("%s --json invalid JSON: %v", cmd, err)
-			}
-			if resp.Name != cmd || resp.Status != "planned" {
-				t.Fatalf("%s --json unexpected payload: %+v", cmd, resp)
-			}
-		})
-	}
-}
-
 func TestRunUnknownCommandAndFlag(t *testing.T) {
 	t.Run("unknown command", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -456,6 +424,8 @@ func TestPhase1MissingRequiredFlagsReturnExit2(t *testing.T) {
 		{"sql", "--file", filepath.Clean(multidayFixture)},
 		{"sql", "--query", "SELECT * FROM spans"},
 		{"mcp", "--backend", "tempo"},
+		{"ui"},
+		{"ui", "--backend", "tempo"},
 	}
 
 	for _, args := range cases {
@@ -857,6 +827,43 @@ func TestPhase3MCPCommand(t *testing.T) {
 		}
 		if !strings.Contains(callResp.Result.Content[0].Text, "trace-multiday-001") {
 			t.Fatalf("triage output missing trace id: %q", callResp.Result.Content[0].Text)
+		}
+	})
+}
+
+func TestPhase4UICommand(t *testing.T) {
+	path := filepath.Clean(multidayFixture)
+
+	t.Run("help", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"ui", "--help"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Usage: seismo ui") {
+			t.Fatalf("unexpected help output: %q", stdout.String())
+		}
+	})
+
+	t.Run("missing_file_exit_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"ui"}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Fatalf("expected error message on stderr")
+		}
+	})
+
+	t.Run("non_loopback_refusal_exit_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"ui", "--file", path, "--addr", "0.0.0.0:8787"}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Fatalf("expected refusal message on stderr")
 		}
 	})
 }

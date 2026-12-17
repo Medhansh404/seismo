@@ -20,6 +20,9 @@ const (
 	defaultTraceListLimit  = 25
 	maxTraceListLimit      = 100
 	maxUpstreamErrChars    = 240
+	connectorHTTPTimeout   = 60 * time.Second
+	listTracesTimeout      = 60 * time.Second
+	loadTraceTimeout       = 10 * time.Minute
 )
 
 type connectRequest struct {
@@ -104,14 +107,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	httpClient := ingest.NewSafeHTTPClient(20*time.Second, s.isSharedMode())
+	httpClient := ingest.NewSafeHTTPClient(connectorHTTPTimeout, s.isSharedMode())
 	conn, baseURL, hint, listProject, err := buildConnectorFromRequest(backend, req, saved, httpClient)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), listTracesTimeout)
 	defer cancel()
 	traces, err := conn.ListTraces(ctx, ingest.ListOptions{
 		Limit:   defaultTraceListLimit,
@@ -241,7 +244,7 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), listTracesTimeout)
 	defer cancel()
 	traces, err := conn.ListTraces(ctx, ingest.ListOptions{
 		Limit:   limit,
@@ -296,7 +299,7 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), loadTraceTimeout)
 	defer cancel()
 	headers, err := conn.FetchHeaders(ctx, traceID)
 	if err != nil {

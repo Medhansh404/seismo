@@ -895,3 +895,26 @@ func TestValidateBrowserURL(t *testing.T) {
 		}
 	}
 }
+
+func TestNonPositiveTimeoutReturnsExit2(t *testing.T) {
+	path := filepath.Clean(baselineFixture)
+	cases := [][]string{
+		{"ingest", "pull", "--backend", "tempo", "--trace", "tr-1", "--timeout", "0s"},
+		{"ingest", "pull", "--backend", "tempo", "--trace", "tr-1", "--timeout", "-5s"},
+		{"slice", "--file", path, "--id", "span-001", "--timeout", "0s"},
+		{"slice", "--backend", "tempo", "--trace", "tr-1", "--id", "span-001", "--timeout", "-5s"},
+		{"ui", "--file", path, "--timeout", "0s"},
+		{"ui", "--timeout", "-1s"},
+	}
+
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr)
+		if code != 2 {
+			t.Errorf("args=%v exit code = %d, want 2 (stdout=%q stderr=%q)", args, code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "--timeout") {
+			t.Errorf("args=%v stderr %q missing --timeout message", args, stderr.String())
+		}
+	}
+}

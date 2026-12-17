@@ -591,3 +591,88 @@ func TestConfigStore_RejectsSymlink(t *testing.T) {
 		t.Fatal("expected SaveConnections to reject symlinked dir")
 	}
 }
+
+func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
+	lfPub := synthCred("pub", "2211")
+	lfSec := synthCred("sec", "6655")
+
+	var pageHits atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/traces":
+			u, p, ok := r.BasicAuth()
+			if !ok || u != lfPub || p != lfSec {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"id":"tr-multi-1","name":"multi-page-agent","timestamp":"2026-03-10T10:00:00Z"}]}`))
+		case "/api/public/observations":
+			page := r.URL.Query().Get("page")
+			if page == "" {
+				page = "1"
+			}
+			pageHits.Add(1)
+			switch page {
+			case "1":
+				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p1-1","traceId":"tr-multi-1","name":"step_1","type":"GENERATION","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"},{"id":"obs-p1-2","traceId":"tr-multi-1","name":"step_2","type":"SPAN","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":1,"totalPages":3}}`))
+			case "2":
+				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p2-1","traceId":"tr-multi-1","name":"step_3","type":"GENERATION","startTime":"2026-03-10T10:00:02Z","endTime":"2026-03-10T10:00:03Z"},{"id":"obs-p2-2","traceId":"tr-multi-1","name":"step_4","type":"SPAN","startTime":"2026-03-10T10:00:03Z","endTime":"2026-03-10T10:00:04Z"}],"meta":{"page":2,"totalPages":3}}`))
+			case "3":
+				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p3-1","traceId":"tr-multi-1","name":"step_5","type":"GENERATION","startTime":"2026-03-10T10:00:04Z","endTime":"2026-03-10T10:00:05Z"},{"id":"obs-p3-2","traceId":"tr-multi-1","name":"step_6","type":"SPAN","startTime":"2026-03-10T10:00:05Z","endTime":"2026-03-10T10:00:06Z"}],"meta":{"page":3,"totalPages":3}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	connRec := postJSON("/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   mock.URL,
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+	})
+	if connRec.Code != http.StatusOK {
+		t.Fatalf("connect status=%d body=%s", connRec.Code, connRec.Body.String())
+	}
+
+	loadRec := postJSON("/api/traces/load", loadTraceRequest{TraceID: "tr-multi-1"})
+	if loadRec.Code != http.StatusOK {
+		t.Fatalf("load trace status=%d body=%s", loadRec.Code, loadRec.Body.String())
+	}
+
+	var summary struct {
+		TraceID   string `json:"trace_id"`
+		SpanCount int    `json:"span_count"`
+	}
+	if err := json.Unmarshal(loadRec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if summary.TraceID != "tr-multi-1" || summary.SpanCount != 6 {
+		t.Fatalf("summary = %+v, want trace_id=tr-multi-1 span_count=6", summary)
+	}
+	if got := pageHits.Load(); got != 3 {
+		t.Fatalf("observation page requests = %d, want 3", got)
+	}
+}

@@ -1915,6 +1915,10 @@ async function loadRemoteTrace(traceId) {
     dom.traceIdLoadBtn.disabled = true;
     dom.traceIdLoadBtn.textContent = 'Loading…';
   }
+  dom.tracePickerList?.querySelectorAll('button').forEach((b) => {
+    b.disabled = true;
+  });
+  showBanner(`Loading trace ${id}… (large traces paginate automatically)`);
   try {
     const summary = await apiFetch('/api/traces/load', {
       method: 'POST',
@@ -1940,6 +1944,9 @@ async function loadRemoteTrace(traceId) {
       dom.traceIdLoadBtn.disabled = false;
       dom.traceIdLoadBtn.textContent = 'Load Trace';
     }
+    dom.tracePickerList?.querySelectorAll('button').forEach((b) => {
+      b.disabled = false;
+    });
   }
 }
 

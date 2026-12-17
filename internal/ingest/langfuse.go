@@ -8,33 +8,53 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Medhansh404/seismo/internal/model"
 )
 
+// ErrResponseTooLarge is returned when an upstream HTTP response exceeds the configured byte limit.
+var ErrResponseTooLarge = errors.New("response body exceeded maximum allowed size")
+
 const (
-	lfDefaultBaseURL = "https://cloud.langfuse.com"
-	lfPageLimit      = 100
-	lfMaxBodyBytes   = 16 << 20
+	lfDefaultBaseURL      = "https://cloud.langfuse.com"
+	lfPageLimit           = 100
+	lfV2PageLimit         = 1000
+	lfDefaultMaxBodyBytes = int64(128 << 20)
+	lfMaxConcurrentPages  = 4
+	lfMaxRetries          = 2
+	lfMaxRetryAfter       = 5 * time.Second
+	lfDefaultTimeout      = 60 * time.Second
+)
+
+const (
+	lfAPIModeAuto int32 = iota
+	lfAPIModeV2
+	lfAPIModeV1
 )
 
 // LangfuseConfig configures the read-only Langfuse REST connector.
 type LangfuseConfig struct {
-	BaseURL    string
-	PublicKey  string
-	SecretKey  string
-	HTTPClient *http.Client
+	BaseURL      string
+	PublicKey    string
+	SecretKey    string
+	HTTPClient   *http.Client
+	MaxBodyBytes int64
 }
 
 // LangfuseConnector fetches traces and observations from Langfuse using HTTP GET only.
 type LangfuseConnector struct {
-	baseURL   string
-	publicKey string
-	secretKey string
-	client    *http.Client
+	baseURL      string
+	publicKey    string
+	secretKey    string
+	client       *http.Client
+	maxBodyBytes int64
+	apiMode      atomic.Int32
 }
 
 // NewLangfuseConnector validates cfg and returns a read-only Langfuse connector.
@@ -55,13 +75,18 @@ func NewLangfuseConnector(cfg LangfuseConfig) (*LangfuseConnector, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = NewSafeHTTPClient(30*time.Second, false)
+		client = NewSafeHTTPClient(lfDefaultTimeout, false)
+	}
+	maxBodyBytes := cfg.MaxBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = lfDefaultMaxBodyBytes
 	}
 	return &LangfuseConnector{
-		baseURL:   normalized,
-		publicKey: cfg.PublicKey,
-		secretKey: cfg.SecretKey,
-		client:    client,
+		baseURL:      normalized,
+		publicKey:    cfg.PublicKey,
+		secretKey:    cfg.SecretKey,
+		client:       client,
+		maxBodyBytes: maxBodyBytes,
 	}, nil
 }
 
@@ -83,6 +108,9 @@ func (c *LangfuseConnector) ListTraces(ctx context.Context, opts ListOptions) ([
 	}
 	var resp lfTracesResponse
 	if err := c.lfGetJSON(ctx, endpoint, &resp); err != nil {
+		if lfIsUnsupportedEndpoint(err) {
+			return c.listTracesFromV2Observations(ctx, opts)
+		}
 		return nil, err
 	}
 	out := make([]TraceMeta, 0, len(resp.Data))
@@ -100,35 +128,242 @@ func (c *LangfuseConnector) ListTraces(ctx context.Context, opts ListOptions) ([
 	return out, nil
 }
 
+func (c *LangfuseConnector) listTracesFromV2Observations(ctx context.Context, opts ListOptions) ([]TraceMeta, error) {
+	obsLimit := lfV2PageLimit
+	if opts.Limit > 0 {
+		obsLimit = opts.Limit * 20
+		if obsLimit < lfPageLimit {
+			obsLimit = lfPageLimit
+		}
+		if obsLimit > lfV2PageLimit {
+			obsLimit = lfV2PageLimit
+		}
+	}
+	q := url.Values{}
+	q.Set("fields", "core,basic,usage,trace_context")
+	q.Set("limit", strconv.Itoa(obsLimit))
+	if !opts.Since.IsZero() {
+		q.Set("fromStartTime", opts.Since.UTC().Format(time.RFC3339Nano))
+	}
+
+	type traceAgg struct {
+		meta         TraceMeta
+		hasTraceName bool
+		hasRootName  bool
+	}
+	byTrace := make(map[string]*traceAgg)
+	_, err := c.streamObservationPage(ctx, "/api/public/v2/observations?"+q.Encode(), func(obs lfObservation) {
+		tid := strings.TrimSpace(obs.TraceID)
+		if tid == "" {
+			return
+		}
+		agg, ok := byTrace[tid]
+		if !ok {
+			agg = &traceAgg{
+				meta: TraceMeta{
+					TraceID: tid,
+					Source:  c.Name(),
+				},
+			}
+			byTrace[tid] = agg
+		}
+		if start, ok := lfParseTime(obs.StartTime); ok {
+			if agg.meta.StartTime.IsZero() || start.Before(agg.meta.StartTime) {
+				agg.meta.StartTime = start
+			}
+		}
+		if tn := strings.TrimSpace(obs.TraceName); tn != "" {
+			agg.meta.Name = tn
+			agg.hasTraceName = true
+		} else if !agg.hasTraceName {
+			if obs.ParentObservationID == "" && strings.TrimSpace(obs.Name) != "" {
+				agg.meta.Name = strings.TrimSpace(obs.Name)
+				agg.hasRootName = true
+			} else if !agg.hasRootName && agg.meta.Name == "" && strings.TrimSpace(obs.Name) != "" {
+				agg.meta.Name = strings.TrimSpace(obs.Name)
+			}
+		}
+		agg.meta.SpanCount++
+		agg.meta.CostUSD += lfResolveCost(obs)
+		if strings.EqualFold(strings.TrimSpace(obs.Level), "ERROR") {
+			agg.meta.ErrorCount++
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]TraceMeta, 0, len(byTrace))
+	for _, agg := range byTrace {
+		out = append(out, agg.meta)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartTime.Equal(out[j].StartTime) {
+			return out[i].StartTime.After(out[j].StartTime)
+		}
+		return out[i].TraceID < out[j].TraceID
+	})
+	if opts.Limit > 0 && len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	return out, nil
+}
+
 func (c *LangfuseConnector) FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
 	traceID = strings.TrimSpace(traceID)
 	if traceID == "" {
 		return nil, errors.New("trace_id is required")
 	}
-	var headers []model.SpanHeader
-	for page := 1; ; page++ {
-		q := url.Values{}
-		q.Set("traceId", traceID)
-		q.Set("page", strconv.Itoa(page))
-		q.Set("limit", strconv.Itoa(lfPageLimit))
-		var resp lfObservationsResponse
-		if err := c.lfGetJSON(ctx, "/api/public/observations?"+q.Encode(), &resp); err != nil {
+	if c.apiMode.Load() != lfAPIModeV1 {
+		headers, err := c.fetchHeadersV2(ctx, traceID)
+		if err == nil {
+			c.apiMode.Store(lfAPIModeV2)
+			return headers, nil
+		}
+		if !lfIsUnsupportedEndpoint(err) {
 			return nil, err
 		}
-		for _, obs := range resp.Data {
-			headers = append(headers, lfNormalizeObservation(obs, traceID))
+		c.apiMode.Store(lfAPIModeV1)
+	}
+	return c.fetchHeadersV1(ctx, traceID)
+}
+
+func (c *LangfuseConnector) fetchHeadersV2(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	fields := "core,basic,time,usage,model,metadata"
+	retriedWithoutMeta := false
+	cursor := ""
+	var headers []model.SpanHeader
+
+	for {
+		q := url.Values{}
+		q.Set("traceId", traceID)
+		q.Set("fields", fields)
+		q.Set("limit", strconv.Itoa(lfV2PageLimit))
+		if cursor != "" {
+			q.Set("cursor", cursor)
 		}
-		if len(resp.Data) == 0 {
+		pageHeaders, meta, err := c.fetchObservationPage(ctx, "/api/public/v2/observations?"+q.Encode(), traceID)
+		if err != nil {
+			if cursor == "" && len(headers) == 0 && !retriedWithoutMeta && lfIsStatus(err, http.StatusBadRequest) {
+				fields = "core,basic,time,usage,model"
+				retriedWithoutMeta = true
+				continue
+			}
+			return nil, err
+		}
+		headers = append(headers, pageHeaders...)
+		if len(pageHeaders) == 0 || meta.Cursor == "" || meta.Cursor == cursor {
 			break
 		}
-		if resp.Meta.TotalPages > 0 && page >= resp.Meta.TotalPages {
-			break
+		cursor = meta.Cursor
+	}
+	return headers, nil
+}
+
+func (c *LangfuseConnector) fetchHeadersV1(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	page1, meta, err := c.fetchV1Page(ctx, traceID, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(page1) == 0 || meta.TotalPages == 1 {
+		return page1, nil
+	}
+	if meta.TotalPages > 1 {
+		return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages)
+	}
+
+	headers := page1
+	if len(page1) < lfPageLimit {
+		return headers, nil
+	}
+	for page := 2; ; page++ {
+		pageHeaders, _, err := c.fetchV1Page(ctx, traceID, page)
+		if err != nil {
+			return nil, err
 		}
-		if resp.Meta.TotalPages == 0 && len(resp.Data) < lfPageLimit {
+		headers = append(headers, pageHeaders...)
+		if len(pageHeaders) < lfPageLimit {
 			break
 		}
 	}
 	return headers, nil
+}
+
+func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID string, page1 []model.SpanHeader, totalPages int) ([]model.SpanHeader, error) {
+	pageResults := make([][]model.SpanHeader, totalPages)
+	pageResults[0] = page1
+
+	remaining := totalPages - 1
+	workers := lfMaxConcurrentPages
+	if remaining < workers {
+		workers = remaining
+	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pageCh := make(chan int, remaining)
+	for p := 2; p <= totalPages; p++ {
+		pageCh <- p
+	}
+	close(pageCh)
+
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range pageCh {
+				if childCtx.Err() != nil {
+					return
+				}
+				hdrs, _, err := c.fetchV1Page(childCtx, traceID, p)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				pageResults[p-1] = hdrs
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	totalHeaders := 0
+	for _, pr := range pageResults {
+		totalHeaders += len(pr)
+	}
+	headers := make([]model.SpanHeader, 0, totalHeaders)
+	for _, pr := range pageResults {
+		headers = append(headers, pr...)
+	}
+	return headers, nil
+}
+
+func (c *LangfuseConnector) fetchV1Page(ctx context.Context, traceID string, page int) ([]model.SpanHeader, lfPageMeta, error) {
+	q := url.Values{}
+	q.Set("traceId", traceID)
+	q.Set("page", strconv.Itoa(page))
+	q.Set("limit", strconv.Itoa(lfPageLimit))
+	return c.fetchObservationPage(ctx, "/api/public/observations?"+q.Encode(), traceID)
+}
+
+func (c *LangfuseConnector) fetchObservationPage(ctx context.Context, pathAndQuery, fallbackTraceID string) ([]model.SpanHeader, lfPageMeta, error) {
+	var headers []model.SpanHeader
+	meta, err := c.streamObservationPage(ctx, pathAndQuery, func(obs lfObservation) {
+		headers = append(headers, lfNormalizeObservation(obs, fallbackTraceID))
+	})
+	if err != nil {
+		return nil, lfPageMeta{}, err
+	}
+	return headers, meta, nil
 }
 
 func (c *LangfuseConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error) {
@@ -138,7 +373,14 @@ func (c *LangfuseConnector) FetchPayload(ctx context.Context, ref model.PayloadR
 	}
 	var obs lfObservation
 	if err := c.lfGetJSON(ctx, "/api/public/observations/"+url.PathEscape(spanID), &obs); err != nil {
-		return RawPayload{}, err
+		if !lfIsUnsupportedEndpoint(err) {
+			return RawPayload{}, err
+		}
+		var v2Err error
+		obs, v2Err = c.fetchPayloadV2(ctx, spanID, ref.TraceID)
+		if v2Err != nil {
+			return RawPayload{}, v2Err
+		}
 	}
 	id := obs.ID
 	if id == "" {
@@ -152,35 +394,277 @@ func (c *LangfuseConnector) FetchPayload(ctx context.Context, ref model.PayloadR
 	}, nil
 }
 
-func (c *LangfuseConnector) lfGetJSON(ctx context.Context, pathAndQuery string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+pathAndQuery, nil)
+func (c *LangfuseConnector) fetchPayloadV2(ctx context.Context, spanID, traceID string) (lfObservation, error) {
+	filterBytes, err := json.Marshal([]lfV2Filter{{
+		Type:     "string",
+		Column:   "id",
+		Operator: "=",
+		Value:    spanID,
+	}})
 	if err != nil {
-		return fmt.Errorf("langfuse build request: %w", err)
+		return lfObservation{}, fmt.Errorf("langfuse encode v2 filter: %w", err)
 	}
-	req.SetBasicAuth(c.publicKey, c.secretKey)
-	req.Header.Set("Accept", "application/json")
+	q := url.Values{}
+	q.Set("fields", "core,io,metadata")
+	q.Set("limit", "1")
+	if tid := strings.TrimSpace(traceID); tid != "" {
+		q.Set("traceId", tid)
+	}
+	q.Set("filter", string(filterBytes))
 
-	resp, err := c.client.Do(req)
+	var resp lfObservationsResponse
+	if err := c.lfGetJSON(ctx, "/api/public/v2/observations?"+q.Encode(), &resp); err != nil {
+		return lfObservation{}, err
+	}
+	if len(resp.Data) == 0 {
+		return lfObservation{}, fmt.Errorf("langfuse observation %q not found", spanID)
+	}
+	return resp.Data[0], nil
+}
+
+func (c *LangfuseConnector) lfDoRequest(ctx context.Context, pathAndQuery string) (*http.Response, error) {
+	for attempt := 0; attempt <= lfMaxRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+pathAndQuery, nil)
+		if err != nil {
+			return nil, fmt.Errorf("langfuse build request: %w", err)
+		}
+		req.SetBasicAuth(c.publicKey, c.secretKey)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("langfuse request failed: %w", err)
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) && attempt < lfMaxRetries {
+			delay := lfRetryDelay(resp.Header.Get("Retry-After"), attempt)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if err := lfSleepCtx(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+			return nil, &lfHTTPError{StatusCode: resp.StatusCode, Body: msg}
+		}
+		return resp, nil
+	}
+	return nil, errors.New("langfuse request retries exhausted")
+}
+
+func (c *LangfuseConnector) lfGetJSON(ctx context.Context, pathAndQuery string, dst any) error {
+	resp, err := c.lfDoRequest(ctx, pathAndQuery)
 	if err != nil {
-		return fmt.Errorf("langfuse request failed: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, lfMaxBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
 	if err != nil {
 		return fmt.Errorf("langfuse read response: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
-		return fmt.Errorf("langfuse HTTP %d: %s", resp.StatusCode, msg)
+	if int64(len(body)) > c.maxBodyBytes {
+		return fmt.Errorf("langfuse response exceeded %d-byte limit: %w", c.maxBodyBytes, ErrResponseTooLarge)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("langfuse decode response: %w", err)
 	}
 	return nil
+}
+
+func (c *LangfuseConnector) streamObservationPage(ctx context.Context, pathAndQuery string, onObs func(lfObservation)) (lfPageMeta, error) {
+	resp, err := c.lfDoRequest(ctx, pathAndQuery)
+	if err != nil {
+		return lfPageMeta{}, err
+	}
+	defer resp.Body.Close()
+
+	lr := newLimitCheckReader(resp.Body, c.maxBodyBytes)
+	dec := json.NewDecoder(lr)
+
+	tok, err := dec.Token()
+	if err != nil {
+		return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return lfPageMeta{}, fmt.Errorf("langfuse decode response: expected JSON object, got %v", tok)
+	}
+
+	var meta lfPageMeta
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return lfPageMeta{}, fmt.Errorf("langfuse decode response: expected object key, got %v", keyTok)
+		}
+		switch key {
+		case "data":
+			tok, err := dec.Token()
+			if err != nil {
+				return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+			}
+			if tok == nil {
+				continue
+			}
+			if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+				return lfPageMeta{}, fmt.Errorf("langfuse decode response: expected data array, got %v", tok)
+			}
+			for dec.More() {
+				var obs lfObservation
+				if err := dec.Decode(&obs); err != nil {
+					return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+				}
+				onObs(obs)
+			}
+			if _, err := dec.Token(); err != nil {
+				return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+			}
+		case "meta":
+			if err := dec.Decode(&meta); err != nil {
+				return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return lfPageMeta{}, lfWrapDecodeErr(lr, err)
+	}
+	if lr.exceeded {
+		return lfPageMeta{}, lr.limitErr()
+	}
+	return meta, nil
+}
+
+type limitCheckReader struct {
+	r         io.Reader
+	remaining int64
+	limit     int64
+	exceeded  bool
+}
+
+func newLimitCheckReader(r io.Reader, limit int64) *limitCheckReader {
+	return &limitCheckReader{
+		r:         r,
+		remaining: limit + 1,
+		limit:     limit,
+	}
+}
+
+func (l *limitCheckReader) limitErr() error {
+	return fmt.Errorf("langfuse response exceeded %d-byte limit: %w", l.limit, ErrResponseTooLarge)
+}
+
+func (l *limitCheckReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, l.limitErr()
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	if l.remaining <= 0 {
+		l.exceeded = true
+		return 0, l.limitErr()
+	}
+	return n, err
+}
+
+func lfWrapDecodeErr(lr *limitCheckReader, err error) error {
+	if lr.exceeded || errors.Is(err, ErrResponseTooLarge) {
+		return lr.limitErr()
+	}
+	return fmt.Errorf("langfuse decode response: %w", err)
+}
+
+type lfHTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *lfHTTPError) Error() string {
+	return fmt.Sprintf("langfuse HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+func lfIsStatus(err error, code int) bool {
+	var httpErr *lfHTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == code
+}
+
+func lfIsUnsupportedEndpoint(err error) bool {
+	var httpErr *lfHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusNotFound ||
+		httpErr.StatusCode == http.StatusMethodNotAllowed ||
+		httpErr.StatusCode == http.StatusNotImplemented
+}
+
+func lfRetryDelay(retryAfter string, attempt int) time.Duration {
+	fallback := 250 * time.Millisecond
+	if attempt > 0 {
+		fallback = 750 * time.Millisecond
+	}
+	ra := strings.TrimSpace(retryAfter)
+	if ra == "" {
+		return fallback
+	}
+	if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+		d := time.Duration(secs) * time.Second
+		if d > lfMaxRetryAfter {
+			return lfMaxRetryAfter
+		}
+		return d
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0
+		}
+		if d > lfMaxRetryAfter {
+			return lfMaxRetryAfter
+		}
+		return d
+	}
+	return fallback
+}
+
+func lfSleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type lfV2Filter struct {
+	Type     string `json:"type"`
+	Column   string `json:"column"`
+	Operator string `json:"operator"`
+	Value    string `json:"value"`
 }
 
 type lfTracesResponse struct {
@@ -201,19 +685,22 @@ type lfObservationsResponse struct {
 }
 
 type lfPageMeta struct {
-	Page       int `json:"page"`
-	Limit      int `json:"limit"`
-	TotalItems int `json:"totalItems"`
-	TotalPages int `json:"totalPages"`
+	Page       int    `json:"page"`
+	Limit      int    `json:"limit"`
+	TotalItems int    `json:"totalItems"`
+	TotalPages int    `json:"totalPages"`
+	Cursor     string `json:"cursor"`
 }
 
 type lfObservation struct {
 	ID                  string             `json:"id"`
 	TraceID             string             `json:"traceId"`
+	TraceName           string             `json:"traceName"`
 	ParentObservationID string             `json:"parentObservationId"`
 	Type                string             `json:"type"`
 	Name                string             `json:"name"`
 	Model               string             `json:"model"`
+	ProvidedModelName   string             `json:"providedModelName"`
 	StartTime           string             `json:"startTime"`
 	EndTime             string             `json:"endTime"`
 	CompletionStartTime string             `json:"completionStartTime"`
@@ -221,6 +708,7 @@ type lfObservation struct {
 	StatusMessage       string             `json:"statusMessage"`
 	CalculatedTotalCost *float64           `json:"calculatedTotalCost"`
 	TotalCost           *float64           `json:"totalCost"`
+	CostDetails         map[string]float64 `json:"costDetails"`
 	UsageDetails        map[string]float64 `json:"usageDetails"`
 	Usage               *lfUsage           `json:"usage"`
 	Metadata            map[string]any     `json:"metadata"`
@@ -251,12 +739,11 @@ func lfNormalizeObservation(obs lfObservation, fallbackTraceID string) model.Spa
 	if compStart, ok := lfParseTime(obs.CompletionStartTime); ok && !start.IsZero() && !compStart.Before(start) {
 		ttftMs = float64(compStart.Sub(start)) / float64(time.Millisecond)
 	}
-	cost := 0.0
-	if obs.CalculatedTotalCost != nil {
-		cost = lfClampFloat(*obs.CalculatedTotalCost)
-	} else if obs.TotalCost != nil {
-		cost = lfClampFloat(*obs.TotalCost)
+	modelName := strings.TrimSpace(obs.ProvidedModelName)
+	if modelName == "" {
+		modelName = strings.TrimSpace(obs.Model)
 	}
+	cost := lfResolveCost(obs)
 
 	status := model.SpanStatusOK
 	errSig := ""
@@ -278,7 +765,7 @@ func lfNormalizeObservation(obs lfObservation, fallbackTraceID string) model.Spa
 		ParentSpanID:   obs.ParentObservationID,
 		Name:           obs.Name,
 		Kind:           lfClassifyKind(obs.Type, obs.Name, meta),
-		Model:          obs.Model,
+		Model:          modelName,
 		Provider:       provider,
 		StartTime:      start,
 		EndTime:        end,
@@ -299,10 +786,42 @@ func lfNormalizeObservation(obs lfObservation, fallbackTraceID string) model.Spa
 	}
 }
 
+func lfResolveCost(obs lfObservation) float64 {
+	if obs.CalculatedTotalCost != nil {
+		return lfClampFloat(*obs.CalculatedTotalCost)
+	}
+	if obs.TotalCost != nil {
+		return lfClampFloat(*obs.TotalCost)
+	}
+	if len(obs.CostDetails) == 0 {
+		return 0
+	}
+	if total, ok := obs.CostDetails["total"]; ok {
+		return lfClampFloat(total)
+	}
+	var sum float64
+	for _, v := range obs.CostDetails {
+		if v > 0 {
+			sum += v
+		}
+	}
+	return lfClampFloat(sum)
+}
+
 func lfClassifyKind(obsType, name string, meta map[string]string) model.SpanKind {
 	switch strings.ToUpper(strings.TrimSpace(obsType)) {
 	case "GENERATION":
 		return model.SpanKindLLM
+	case "AGENT":
+		return model.SpanKindAgent
+	case "TOOL":
+		return model.SpanKindTool
+	case "CHAIN", "WORKFLOW":
+		return model.SpanKindWorkflow
+	case "RETRIEVER", "EMBEDDING":
+		return model.SpanKindRetrieval
+	case "GUARDRAIL", "EVALUATOR":
+		return model.SpanKindGuardrail
 	case "SPAN":
 		hint := strings.ToLower(name + " " + meta["kind"] + " " + meta["span_type"])
 		switch {

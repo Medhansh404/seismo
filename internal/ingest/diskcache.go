@@ -72,9 +72,10 @@ type CachedConnector struct {
 }
 
 var (
-	_ Connector     = (*CachedConnector)(nil)
-	_ RemoteTriager = (*CachedConnector)(nil)
-	_ WindowFetcher = (*CachedConnector)(nil)
+	_ Connector      = (*CachedConnector)(nil)
+	_ RemoteTriager  = (*CachedConnector)(nil)
+	_ WindowFetcher  = (*CachedConnector)(nil)
+	_ TraceEstimator = (*CachedConnector)(nil)
 )
 
 // NewCachedConnector creates a disk-cached decorator around inner.
@@ -134,6 +135,23 @@ func (c *CachedConnector) TriageRemote(ctx context.Context, traceID string, opts
 	return rt.TriageRemote(ctx, traceID, opts)
 }
 
+// EstimateFetch returns an instant cache estimate on hit or delegates to the inner estimator.
+func (c *CachedConnector) EstimateFetch(ctx context.Context, traceID string) (TraceEstimate, error) {
+	if !c.cfg.BypassRead {
+		key := c.cacheKey(traceID)
+		if headers, hit, err := c.readEntry(key, traceID); err == nil && hit {
+			return TraceEstimate{
+				TotalSpans: len(headers),
+				APIMode:    "cache",
+			}, nil
+		}
+	}
+	if te, ok := c.inner.(TraceEstimator); ok {
+		return te.EstimateFetch(ctx, traceID)
+	}
+	return TraceEstimate{}, nil
+}
+
 // FetchHeadersWindow forwards bounded window fetches or filters cached headers by [from, to].
 func (c *CachedConnector) FetchHeadersWindow(ctx context.Context, traceID string, from, to time.Time) ([]model.SpanHeader, error) {
 	if wf, ok := c.inner.(WindowFetcher); ok {
@@ -159,6 +177,16 @@ func (c *CachedConnector) FetchHeaders(ctx context.Context, traceID string) ([]m
 			return nil, err
 		}
 		if hit {
+			ReportProgress(ctx, FetchProgress{
+				Phase:        "cached",
+				TraceID:      traceID,
+				Backend:      c.inner.Name(),
+				SpansFetched: len(headers),
+				TotalSpans:   len(headers),
+				Percent:      100,
+				CacheHit:     true,
+				Message:      fmt.Sprintf("Loaded %d spans from local cache", len(headers)),
+			})
 			return headers, nil
 		}
 	}

@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/model"
 )
 
 func synthCred(prefix, suffix string) string {
@@ -787,5 +793,217 @@ func TestConnectLangfuseCHAndSecurityNonLeakage(t *testing.T) {
 	forgetRec := postJSON("/api/disconnect", disconnectRequest{Backend: "langfuse-ch", Forget: true})
 	if forgetRec.Code != http.StatusOK {
 		t.Fatalf("disconnect+forget status=%d body=%s", forgetRec.Code, forgetRec.Body.String())
+	}
+}
+
+func TestHandleLoadProgressEndpoint(t *testing.T) {
+	lfPub := synthCred("pub", "3011")
+	lfSec := synthCred("sec", "3022")
+	page2Entered := make(chan struct{})
+	releasePage2 := make(chan struct{})
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/traces":
+			_, _ = w.Write([]byte(`{"data":[{"id":"tr-prog-ui","name":"prog","timestamp":"2026-03-10T10:00:00Z"}]}`))
+		case "/api/public/v2/observations":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/public/observations":
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"o1","traceId":"tr-prog-ui","type":"SPAN","name":"s1","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":100,"totalItems":2,"totalPages":2}}`))
+				return
+			}
+			close(page2Entered)
+			<-releasePage2
+			_, _ = w.Write([]byte(`{"data":[{"id":"o2","traceId":"tr-prog-ui","type":"SPAN","name":"s2","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":2,"limit":100,"totalItems":2,"totalPages":2}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Unauthenticated request to /api/traces/progress must return 401.
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /api/traces/progress = %d, want 401", unauthRec.Code)
+	}
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	connRec := postJSON("/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   mock.URL,
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+	})
+	if connRec.Code != http.StatusOK {
+		t.Fatalf("connect status=%d body=%s", connRec.Code, connRec.Body.String())
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postJSON("/api/traces/load", loadTraceRequest{TraceID: "tr-prog-ui"})
+	}()
+
+	<-page2Entered
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	if progRec.Code != http.StatusOK || progRec.Header().Get("Cache-Control") != "no-store" {
+		close(releasePage2)
+		t.Fatalf("progress code=%d cc=%q", progRec.Code, progRec.Header().Get("Cache-Control"))
+	}
+	var snap loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &snap); err != nil {
+		close(releasePage2)
+		t.Fatalf("decode progress: %v", err)
+	}
+	if !snap.Active || snap.TraceID != "tr-prog-ui" || snap.PagesFetched < 1 || snap.TotalPages != 2 || snap.Percent <= 0 {
+		close(releasePage2)
+		t.Fatalf("expected active in-flight progress snapshot, got %+v", snap)
+	}
+
+	close(releasePage2)
+	loadRec := <-done
+	if loadRec.Code != http.StatusOK {
+		t.Fatalf("load status=%d body=%s", loadRec.Code, loadRec.Body.String())
+	}
+
+	afterRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(afterRec, progReq)
+	var after loadProgressState
+	if err := json.Unmarshal(afterRec.Body.Bytes(), &after); err != nil {
+		t.Fatalf("decode final progress: %v", err)
+	}
+	if after.Active || after.Phase != "done" || after.Percent != 100 {
+		t.Fatalf("expected completed progress snapshot, got %+v", after)
+	}
+}
+
+type stubPartialFastConnector struct {
+	partialHeaders []model.SpanHeader
+	fastCalls      int
+}
+
+func (s *stubPartialFastConnector) Name() string { return "langfuse" }
+func (s *stubPartialFastConnector) ListTraces(context.Context, ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return nil, nil
+}
+func (s *stubPartialFastConnector) FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	ingest.ReportProgress(ctx, ingest.FetchProgress{
+		Phase:        "fetching",
+		TraceID:      traceID,
+		Backend:      "langfuse",
+		SpansFetched: len(s.partialHeaders),
+		TotalSpans:   10,
+		PagesFetched: 1,
+		TotalPages:   5,
+		Percent:      20,
+		ETASeconds:   42,
+	})
+	return nil, &ingest.PartialFetchError{
+		Fetched:    len(s.partialHeaders),
+		TotalSpans: 10,
+		Headers:    s.partialHeaders,
+		Cause:      errors.New("upstream 504"),
+	}
+}
+func (s *stubPartialFastConnector) FetchPayload(context.Context, model.PayloadRef) (ingest.RawPayload, error) {
+	return ingest.RawPayload{}, nil
+}
+func (s *stubPartialFastConnector) TriageRemote(_ context.Context, traceID string, _ ingest.RemoteTriageOptions) (model.TraceSummary, error) {
+	s.fastCalls++
+	return model.TraceSummary{
+		TraceID:     traceID,
+		Source:      "langfuse",
+		SpanCount:   33736,
+		ErrorCount:  2,
+		Approximate: true,
+	}, nil
+}
+
+func TestLoadTracePartialAndFastAndETA(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	conn := &stubPartialFastConnector{
+		partialHeaders: []model.SpanHeader{
+			{SpanID: "sp-1", TraceID: "tr-part", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+			{SpanID: "sp-2", TraceID: "tr-part", Name: "step_2", Kind: model.SpanKindTool, StartTime: now.Add(time.Second), EndTime: now.Add(2 * time.Second), Status: model.SpanStatusOK},
+		},
+	}
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Partial fetch preserves spans and returns HTTP 200 with partial=true.
+	partRec := postJSON("/api/traces/load", loadTraceRequest{TraceID: "tr-part"})
+	if partRec.Code != http.StatusOK {
+		t.Fatalf("partial load code=%d want 200 body=%s", partRec.Code, partRec.Body.String())
+	}
+	var partSum model.TraceSummary
+	if err := json.Unmarshal(partRec.Body.Bytes(), &partSum); err != nil {
+		t.Fatalf("decode partial summary: %v", err)
+	}
+	if !partSum.Partial || partSum.SpanCount != 2 {
+		t.Fatalf("expected partial=true span_count=2, got %+v", partSum)
+	}
+
+	// Progress snapshot carries eta_seconds from the fetch callback.
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	var prog loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if prog.ETASeconds != 42 || prog.Phase != "partial" {
+		t.Fatalf("expected eta_seconds=42 phase=partial, got %+v", prog)
+	}
+
+	// Fast triage delegates to RemoteTriager without full header fetch.
+	fastRec := postJSON("/api/traces/load", loadTraceRequest{TraceID: "tr-part", Fast: true})
+	if fastRec.Code != http.StatusOK {
+		t.Fatalf("fast load code=%d want 200 body=%s", fastRec.Code, fastRec.Body.String())
+	}
+	var fastSum model.TraceSummary
+	if err := json.Unmarshal(fastRec.Body.Bytes(), &fastSum); err != nil {
+		t.Fatalf("decode fast summary: %v", err)
+	}
+	if !fastSum.Approximate || fastSum.SpanCount != 33736 || conn.fastCalls != 1 {
+		t.Fatalf("unexpected fast summary=%+v fastCalls=%d", fastSum, conn.fastCalls)
 	}
 }

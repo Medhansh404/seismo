@@ -191,7 +191,16 @@ func (c *LangfuseCHConnector) FetchHeadersWindow(ctx context.Context, traceID st
 		c.database, where,
 	)
 
+	ReportProgress(ctx, FetchProgress{
+		Phase:   "fetching",
+		TraceID: traceID,
+		Backend: c.Name(),
+		Percent: -1,
+		Message: "Querying ClickHouse observations...",
+	})
+
 	byID := make(map[string]lfchDedupEntry)
+	streamed := 0
 	err := c.execStream(ctx, sql, params, func(dec *json.Decoder) error {
 		var row lfchObservationRow
 		if err := dec.Decode(&row); err != nil {
@@ -209,6 +218,17 @@ func (c *LangfuseCHConnector) FetchHeadersWindow(ctx context.Context, traceID st
 			eventTS:    evTS,
 			eventTSRaw: row.EventTS,
 			deleted:    lfchIsDeleted(row.IsDeleted),
+		}
+		streamed++
+		if streamed%1000 == 0 {
+			ReportProgress(ctx, FetchProgress{
+				Phase:        "fetching",
+				TraceID:      traceID,
+				Backend:      c.Name(),
+				SpansFetched: streamed,
+				Percent:      -1,
+				Message:      fmt.Sprintf("Streaming ClickHouse rows · %d spans", streamed),
+			})
 		}
 		return nil
 	})

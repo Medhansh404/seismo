@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,7 +23,6 @@ const (
 	maxUpstreamErrChars    = 240
 	connectorHTTPTimeout   = 60 * time.Second
 	listTracesTimeout      = 60 * time.Second
-	loadTraceTimeout       = 10 * time.Minute
 )
 
 type connectRequest struct {
@@ -59,7 +59,16 @@ type disconnectRequest struct {
 }
 
 type loadTraceRequest struct {
-	TraceID string `json:"trace_id"`
+	TraceID        string `json:"trace_id"`
+	Fast           bool   `json:"fast,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+type loadProgressState struct {
+	Active    bool  `json:"active"`
+	ElapsedMs int64 `json:"elapsed_ms"`
+	ingest.FetchProgress
+	startedAt time.Time
 }
 
 func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +118,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpClient := ingest.NewSafeHTTPClient(connectorHTTPTimeout, s.isSharedMode())
-	conn, baseURL, hint, listProject, err := buildConnectorFromRequest(backend, req, saved, httpClient)
+	ckptDir := ""
+	if !s.isSharedMode() {
+		ckptDir = ingest.DefaultCheckpointDir()
+	}
+	conn, baseURL, hint, listProject, err := buildConnectorFromRequest(backend, req, saved, httpClient, ckptDir)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -309,15 +322,79 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), loadTraceTimeout)
-	defer cancel()
-	headers, err := conn.FetchHeaders(ctx, traceID)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to fetch trace headers: %s", sanitizeUpstreamError(err)))
-		return
+	ctx := r.Context()
+	if req.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSeconds)*time.Second)
+		defer cancel()
 	}
+
+	s.startLoadProgress(traceID, conn.Name())
+	loadDonePhase := "error"
+	loadDonePct := 0
+	loadDoneMsg := ""
+	defer func() {
+		s.finishLoadProgress(loadDonePhase, loadDonePct, loadDoneMsg)
+	}()
+
+	if req.Fast {
+		if rt, ok := conn.(ingest.RemoteTriager); ok {
+			s.updateLoadProgress(ingest.FetchProgress{
+				Phase:   "fetching",
+				TraceID: traceID,
+				Backend: conn.Name(),
+				Percent: 50,
+				Message: "Running fast server-side triage…",
+			})
+			summary, ferr := rt.TriageRemote(ctx, traceID, ingest.RemoteTriageOptions{
+				IdleGapThreshold: s.profilerConfig().IdleGapThreshold,
+			})
+			if ferr != nil {
+				loadDoneMsg = sanitizeUpstreamError(ferr)
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed fast triage: %s", sanitizeUpstreamError(ferr)))
+				return
+			}
+			loadDonePhase = "done"
+			loadDonePct = 100
+			loadDoneMsg = fmt.Sprintf("Fast triage: %d spans", summary.SpanCount)
+			writeJSON(w, http.StatusOK, summary)
+			return
+		}
+	}
+
+	progCtx := ingest.WithProgress(ctx, func(p ingest.FetchProgress) {
+		s.updateLoadProgress(p)
+	})
+	headers, err := conn.FetchHeaders(progCtx, traceID)
+	isPartial := false
+	if err != nil {
+		var partial *ingest.PartialFetchError
+		if errors.As(err, &partial) && len(partial.Headers) > 0 {
+			headers = partial.Headers
+			isPartial = true
+		} else {
+			if ctx.Err() != nil {
+				loadDonePhase = "canceled"
+				loadDoneMsg = "Trace load canceled"
+			} else {
+				loadDoneMsg = sanitizeUpstreamError(err)
+			}
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to fetch trace headers: %s", sanitizeUpstreamError(err)))
+			return
+		}
+	}
+	s.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		TraceID:      traceID,
+		Backend:      conn.Name(),
+		SpansFetched: len(headers),
+		TotalSpans:   len(headers),
+		Percent:      95,
+		Message:      fmt.Sprintf("Indexing %d spans…", len(headers)),
+	})
 	tr, err := profiler.NewTrace(traceID, conn.Name(), headers)
 	if err != nil {
+		loadDoneMsg = err.Error()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -338,7 +415,111 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	summary := profiler.Triage(tr, s.profilerConfig())
+	if isPartial {
+		summary.Partial = true
+		loadDonePhase = "partial"
+		loadDonePct = 100
+		loadDoneMsg = fmt.Sprintf("Loaded %d partial spans (checkpointed)", len(headers))
+	} else {
+		loadDonePhase = "done"
+		loadDonePct = 100
+		loadDoneMsg = fmt.Sprintf("Loaded %d spans", len(headers))
+	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleLoadProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	s.loadMu.RLock()
+	snap := s.loadProg
+	s.loadMu.RUnlock()
+	if snap.Active && !snap.startedAt.IsZero() {
+		snap.ElapsedMs = time.Since(snap.startedAt).Milliseconds()
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) startLoadProgress(traceID, backend string) {
+	s.loadMu.Lock()
+	s.loadProg = loadProgressState{
+		Active:    true,
+		startedAt: time.Now(),
+		FetchProgress: ingest.FetchProgress{
+			Phase:   "fetching",
+			TraceID: traceID,
+			Backend: backend,
+			Percent: -1,
+			Message: "Contacting backend…",
+		},
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Server) updateLoadProgress(p ingest.FetchProgress) {
+	s.loadMu.Lock()
+	if !s.loadProg.Active {
+		s.loadMu.Unlock()
+		return
+	}
+	if p.Phase != "" {
+		s.loadProg.Phase = p.Phase
+	}
+	if p.TraceID != "" {
+		s.loadProg.TraceID = p.TraceID
+	}
+	if p.Backend != "" {
+		s.loadProg.Backend = p.Backend
+	}
+	if p.SpansFetched > 0 {
+		s.loadProg.SpansFetched = p.SpansFetched
+	}
+	if p.TotalSpans > 0 {
+		s.loadProg.TotalSpans = p.TotalSpans
+	}
+	if p.PagesFetched > 0 {
+		s.loadProg.PagesFetched = p.PagesFetched
+	}
+	if p.TotalPages > 0 {
+		s.loadProg.TotalPages = p.TotalPages
+	}
+	if p.Percent >= 0 {
+		s.loadProg.Percent = p.Percent
+	}
+	if p.PageSize > 0 {
+		s.loadProg.PageSize = p.PageSize
+	}
+	if p.ETASeconds > 0 {
+		s.loadProg.ETASeconds = p.ETASeconds
+	}
+	if p.Message != "" {
+		s.loadProg.Message = p.Message
+	}
+	if p.CacheHit {
+		s.loadProg.CacheHit = true
+	}
+	if !s.loadProg.startedAt.IsZero() {
+		s.loadProg.ElapsedMs = time.Since(s.loadProg.startedAt).Milliseconds()
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Server) finishLoadProgress(phase string, pct int, msg string) {
+	s.loadMu.Lock()
+	s.loadProg.Active = false
+	s.loadProg.Phase = phase
+	if pct >= 0 {
+		s.loadProg.Percent = pct
+	}
+	if msg != "" {
+		s.loadProg.Message = msg
+	}
+	if !s.loadProg.startedAt.IsZero() {
+		s.loadProg.ElapsedMs = time.Since(s.loadProg.startedAt).Milliseconds()
+	}
+	s.loadMu.Unlock()
 }
 
 func (s *Server) connectionSnapshot(traces []ingest.TraceMeta) connectionResponse {
@@ -378,7 +559,7 @@ func (s *Server) connectionSnapshot(traces []ingest.TraceMeta) connectionRespons
 	return resp
 }
 
-func buildConnectorFromRequest(backend string, req connectRequest, saved *SavedConnections, httpClient *http.Client) (ingest.Connector, string, string, string, error) {
+func buildConnectorFromRequest(backend string, req connectRequest, saved *SavedConnections, httpClient *http.Client, checkpointDir string) (ingest.Connector, string, string, string, error) {
 	switch backend {
 	case "langfuse":
 		var sv SavedLangfuseConfig
@@ -395,10 +576,11 @@ func buildConnectorFromRequest(backend string, req connectRequest, saved *SavedC
 		pub := firstNonEmpty(req.PublicKey, sv.PublicKey)
 		sec := firstNonEmpty(req.SecretKey, sv.SecretKey)
 		conn, err := ingest.NewLangfuseConnector(ingest.LangfuseConfig{
-			BaseURL:    base,
-			PublicKey:  pub,
-			SecretKey:  sec,
-			HTTPClient: httpClient,
+			BaseURL:       base,
+			PublicKey:     pub,
+			SecretKey:     sec,
+			HTTPClient:    httpClient,
+			CheckpointDir: checkpointDir,
 		})
 		return conn, base, MaskKeyHint(pub), "", err
 

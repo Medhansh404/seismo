@@ -294,6 +294,7 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 		}
 	}
 
+	pagesFetched := 0
 	for {
 		pageHeaders, meta, err := c.fetchV2PageAIMD(ctx, traceID, fields, cursor, from, to)
 		if err != nil {
@@ -302,9 +303,20 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 				retriedWithoutMeta = true
 				continue
 			}
-			return nil, lfWrapPartial(len(headers), err)
+			return nil, lfWrapPartial(headers, 0, err)
 		}
+		pagesFetched++
 		headers = append(headers, pageHeaders...)
+		ReportProgress(ctx, FetchProgress{
+			Phase:        "fetching",
+			TraceID:      traceID,
+			Backend:      c.Name(),
+			SpansFetched: len(headers),
+			PagesFetched: pagesFetched,
+			Percent:      -1,
+			PageSize:     c.aimd.v2Limit(),
+			Message:      fmt.Sprintf("Page %d · %d spans fetched", pagesFetched, len(headers)),
+		})
 		nextCursor := meta.Cursor
 		if ckpt != nil {
 			state := lfCheckpoint{
@@ -315,7 +327,7 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 				Fields:   fields,
 			}
 			if err := ckpt.appendPage(pageHeaders, state); err != nil {
-				return nil, lfWrapPartial(len(headers), err)
+				return nil, lfWrapPartial(headers, 0, err)
 			}
 		}
 		if len(pageHeaders) == 0 || nextCursor == "" || nextCursor == cursor {
@@ -330,74 +342,105 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 }
 
 func (c *LangfuseConnector) fetchHeadersV1WithCheckpoint(ctx context.Context, traceID string, prefix []model.SpanHeader, resume *lfCheckpoint, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
-	if resume != nil && resume.Mode == "v1" && resume.NextPage > 1 {
-		return c.fetchV1Sequential(ctx, traceID, prefix, resume.NextPage, resume.TotalPages, resume.PageSize, time.Time{}, time.Time{}, ckpt)
+	if resume != nil && resume.Mode == "v1" {
+		donePages := make(map[int]struct{}, len(resume.CompletedPages))
+		for _, p := range resume.CompletedPages {
+			if p > 0 {
+				donePages[p] = struct{}{}
+			}
+		}
+		if len(donePages) == 0 && resume.NextPage > 1 {
+			for p := 1; p < resume.NextPage; p++ {
+				donePages[p] = struct{}{}
+			}
+		}
+		if len(donePages) > 0 && resume.TotalPages > 1 {
+			return c.fetchV1RemainingPages(ctx, traceID, prefix, resume.TotalPages, resume.TotalSpans, resume.PageSize, time.Time{}, time.Time{}, donePages, ckpt)
+		}
+		if resume.NextPage > 1 {
+			return c.fetchV1Sequential(ctx, traceID, prefix, resume.NextPage, resume.TotalPages, resume.TotalSpans, resume.PageSize, time.Time{}, time.Time{}, ckpt)
+		}
 	}
 
 	page1, meta, usedLimit, err := c.fetchV1PageAIMD(ctx, traceID, 1, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, err
 	}
-	if meta.TotalItems > lfV1ShardThreshold {
-		sharded, ok, err := c.fetchHeadersV1Sharded(ctx, traceID, page1, meta.TotalItems, ckpt)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return sharded, nil
-		}
-	}
+	ReportProgress(ctx, lfV1Progress(traceID, 1, meta.TotalPages, len(page1), meta.TotalItems, usedLimit, 0))
 	if ckpt != nil {
 		state := lfCheckpoint{
-			Mode:       "v1",
-			NextPage:   2,
-			TotalPages: meta.TotalPages,
-			PageSize:   usedLimit,
-			Count:      len(page1),
+			Mode:           "v1",
+			NextPage:       2,
+			TotalPages:     meta.TotalPages,
+			TotalSpans:     meta.TotalItems,
+			PageSize:       usedLimit,
+			Count:          len(page1),
+			CompletedPages: []int{1},
 		}
 		if err := ckpt.appendPage(page1, state); err != nil {
-			return nil, lfWrapPartial(len(page1), err)
+			return nil, lfWrapPartial(page1, meta.TotalItems, err)
 		}
 	}
 	if len(page1) == 0 || meta.TotalPages == 1 {
 		return page1, nil
 	}
-	if ckpt != nil || c.aimd.v1Concurrency() <= 1 {
-		return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, usedLimit, time.Time{}, time.Time{}, ckpt)
-	}
 	if meta.TotalPages > 1 {
-		return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, usedLimit, time.Time{}, time.Time{})
+		if c.aimd.v1Concurrency() <= 1 {
+			return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, meta.TotalItems, usedLimit, time.Time{}, time.Time{}, ckpt)
+		}
+		return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, meta.TotalItems, usedLimit, time.Time{}, time.Time{}, map[int]struct{}{1: {}}, ckpt)
 	}
 	if len(page1) < usedLimit {
 		return page1, nil
 	}
-	return c.fetchV1Sequential(ctx, traceID, page1, 2, 0, usedLimit, time.Time{}, time.Time{}, nil)
+	return c.fetchV1Sequential(ctx, traceID, page1, 2, 0, meta.TotalItems, usedLimit, time.Time{}, time.Time{}, ckpt)
 }
 
-func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID string, page1 []model.SpanHeader, totalPages, pageLimit int, from, to time.Time) ([]model.SpanHeader, error) {
-	pageResults := make([][]model.SpanHeader, totalPages)
-	pageResults[0] = page1
+func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID string, prefix []model.SpanHeader, totalPages, totalSpans, pageLimit int, from, to time.Time, donePages map[int]struct{}, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
+	missing := make([]int, 0, totalPages)
+	for p := 1; p <= totalPages; p++ {
+		if _, ok := donePages[p]; !ok {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) == 0 {
+		return lfDedupeHeaders(prefix), nil
+	}
 
-	remaining := totalPages - 1
+	pageResults := make([][]model.SpanHeader, totalPages)
 	workers := c.aimd.v1Concurrency()
 	if workers < 1 {
 		workers = 1
 	}
-	if remaining < workers {
-		workers = remaining
+	if len(missing) < workers {
+		workers = len(missing)
 	}
 
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pageCh := make(chan int, remaining)
-	for p := 2; p <= totalPages; p++ {
+	pageCh := make(chan int, len(missing))
+	for _, p := range missing {
 		pageCh <- p
 	}
 	close(pageCh)
 
+	startedAt := time.Now()
 	var firstErr error
 	var errOnce sync.Once
+	var ckptMu sync.Mutex
+	completed := make(map[int]struct{}, len(donePages)+len(missing))
+	for p := range donePages {
+		completed[p] = struct{}{}
+	}
+	var pagesDone atomic.Int64
+	var pagesThisRun atomic.Int64
+	var spansDone atomic.Int64
+	var totalSpansAtom atomic.Int64
+	pagesDone.Store(int64(len(donePages)))
+	spansDone.Store(int64(len(prefix)))
+	totalSpansAtom.Store(int64(totalSpans))
+
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -407,7 +450,7 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 				if childCtx.Err() != nil {
 					return
 				}
-				hdrs, _, _, err := c.fetchV1PageAIMD(childCtx, traceID, p, from, to)
+				hdrs, meta, usedLim, err := c.fetchV1PageAIMD(childCtx, traceID, p, from, to)
 				if err != nil {
 					errOnce.Do(func() {
 						firstErr = err
@@ -416,28 +459,67 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 					return
 				}
 				pageResults[p-1] = hdrs
+				if meta.TotalItems > 0 {
+					totalSpansAtom.Store(int64(meta.TotalItems))
+				}
+				doneP := int(pagesDone.Add(1))
+				runP := pagesThisRun.Add(1)
+				doneS := int(spansDone.Add(int64(len(hdrs))))
+				knownTotal := int(totalSpansAtom.Load())
+
+				if ckpt != nil {
+					ckptMu.Lock()
+					completed[p] = struct{}{}
+					cpList := make([]int, 0, len(completed))
+					for cp := range completed {
+						cpList = append(cpList, cp)
+					}
+					state := lfCheckpoint{
+						Mode:           "v1",
+						TotalPages:     totalPages,
+						TotalSpans:     knownTotal,
+						PageSize:       usedLim,
+						Count:          doneS,
+						CompletedPages: cpList,
+					}
+					cerr := ckpt.appendPage(hdrs, state)
+					ckptMu.Unlock()
+					if cerr != nil {
+						errOnce.Do(func() {
+							firstErr = cerr
+							cancel()
+						})
+						return
+					}
+				}
+
+				etaSec := 0
+				if rem := totalPages - doneP; rem > 0 && runP > 0 {
+					elapsed := time.Since(startedAt).Seconds()
+					if elapsed > 0 {
+						etaSec = int((elapsed / float64(runP)) * float64(rem))
+					}
+				}
+				ReportProgress(ctx, lfV1Progress(traceID, doneP, totalPages, doneS, knownTotal, usedLim, etaSec))
 			}
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		fetched := 0
-		for _, pr := range pageResults {
-			fetched += len(pr)
-		}
-		return nil, lfWrapPartial(fetched, firstErr)
-	}
 
-	totalHeaders := 0
+	totalHeaders := len(prefix)
 	for _, pr := range pageResults {
 		totalHeaders += len(pr)
 	}
 	headers := make([]model.SpanHeader, 0, totalHeaders)
+	headers = append(headers, prefix...)
 	for _, pr := range pageResults {
 		headers = append(headers, pr...)
 	}
-	if pageLimit != c.aimd.v1Limit() || !from.IsZero() || !to.IsZero() {
+	if len(prefix) > 0 || pageLimit != c.aimd.v1Limit() || !from.IsZero() || !to.IsZero() {
 		headers = lfDedupeHeaders(headers)
+	}
+	if firstErr != nil {
+		return nil, lfWrapPartial(headers, int(totalSpansAtom.Load()), firstErr)
 	}
 	return headers, nil
 }

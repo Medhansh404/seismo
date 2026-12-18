@@ -363,9 +363,10 @@ func BuildConnectorFromSaved(sc *SavedConnections, backend string) (ingest.Conne
 		}
 		base := firstNonEmpty(sc.Langfuse.BaseURL, "https://cloud.langfuse.com")
 		conn, err := ingest.NewLangfuseConnector(ingest.LangfuseConfig{
-			BaseURL:   base,
-			PublicKey: sc.Langfuse.PublicKey,
-			SecretKey: sc.Langfuse.SecretKey,
+			BaseURL:       base,
+			PublicKey:     sc.Langfuse.PublicKey,
+			SecretKey:     sc.Langfuse.SecretKey,
+			CheckpointDir: ingest.DefaultCheckpointDir(),
 		})
 		return conn, base, MaskKeyHint(sc.Langfuse.PublicKey), err
 	case "langsmith":

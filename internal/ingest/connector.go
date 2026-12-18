@@ -85,8 +85,23 @@ type WindowFetcher interface {
 
 // PartialFetchError wraps a failure that occurred after fetching a prefix of spans.
 type PartialFetchError struct {
-	Fetched int
-	Cause   error
+	Fetched    int
+	TotalSpans int
+	Headers    []model.SpanHeader
+	Cause      error
+}
+
+// TraceEstimate describes expected trace size and pull duration before full pagination.
+type TraceEstimate struct {
+	TotalSpans int           `json:"total_spans"`
+	TotalPages int           `json:"total_pages"`
+	Estimated  time.Duration `json:"estimated"`
+	APIMode    string        `json:"api_mode,omitempty"`
+}
+
+// TraceEstimator probes trace size before committing to a full pagination pull.
+type TraceEstimator interface {
+	EstimateFetch(ctx context.Context, traceID string) (TraceEstimate, error)
 }
 
 func (e *PartialFetchError) Error() string {
@@ -95,6 +110,42 @@ func (e *PartialFetchError) Error() string {
 
 func (e *PartialFetchError) Unwrap() error {
 	return e.Cause
+}
+
+// FetchProgress reports incremental progress while paginating or streaming a trace.
+type FetchProgress struct {
+	Phase        string `json:"phase"`
+	TraceID      string `json:"trace_id,omitempty"`
+	Backend      string `json:"backend,omitempty"`
+	SpansFetched int    `json:"spans_fetched"`
+	TotalSpans   int    `json:"total_spans,omitempty"`
+	PagesFetched int    `json:"pages_fetched"`
+	TotalPages   int    `json:"total_pages,omitempty"`
+	Percent      int    `json:"percent"`
+	PageSize     int    `json:"page_size,omitempty"`
+	ETASeconds   int    `json:"eta_seconds,omitempty"`
+	Message      string `json:"message,omitempty"`
+	CacheHit     bool   `json:"cache_hit,omitempty"`
+}
+
+type progressFuncKey struct{}
+
+// WithProgress attaches a progress reporter callback to ctx.
+func WithProgress(ctx context.Context, fn func(FetchProgress)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressFuncKey{}, fn)
+}
+
+// ReportProgress invokes any progress reporter attached to ctx.
+func ReportProgress(ctx context.Context, p FetchProgress) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(progressFuncKey{}).(func(FetchProgress)); ok && fn != nil {
+		fn(p)
+	}
 }
 
 // IsLoopbackAddr reports whether addr binds strictly to a loopback host.

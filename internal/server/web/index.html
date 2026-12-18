@@ -387,7 +387,21 @@
           <div class="trace-id-row">
             <input type="text" id="trace-id-input" class="text-input text-input-sm" placeholder="Or paste a trace ID…">
             <button type="button" id="trace-id-load-btn" class="btn btn-primary">Load Trace</button>
+            <button type="button" id="trace-id-fast-btn" class="btn btn-subtle" title="Instant server-side summary with error &amp; hotspot span IDs">Fast (~3s)</button>
           </div>
+        </div>
+        <div id="trace-load-progress" class="load-progress hidden" role="status" aria-live="polite">
+          <div class="load-progress-top">
+            <span id="trace-load-message" class="load-progress-msg">Fetching trace…</span>
+            <div class="load-progress-right">
+              <span id="trace-load-pct" class="mono-pill">0s</span>
+              <button type="button" id="trace-load-cancel" class="btn btn-subtle btn-xs">Cancel</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="trace-load-fill" class="progress-fill indeterminate"></div>
+          </div>
+          <div id="trace-load-meta" class="load-progress-meta"></div>
         </div>
         <input type="search" id="trace-filter-input" class="text-input text-input-sm" placeholder="Filter recent traces by name or ID…">
         <div id="trace-picker-list" class="trace-picker-list"></div>

@@ -67,6 +67,8 @@ type Server struct {
 	onReady       func(launchURL string)
 
 	configMu    sync.Mutex
+	loadMu      sync.RWMutex
+	loadProg    loadProgressState
 	mu          sync.RWMutex
 	trace       *profiler.Trace
 	traceFile   string
@@ -235,6 +237,7 @@ func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/api/traces", s.handleListTraces)
 	mux.HandleFunc("/api/traces/load", s.handleLoadTrace)
+	mux.HandleFunc("/api/traces/progress", s.handleLoadProgress)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.Handle("/", staticHandler)
 

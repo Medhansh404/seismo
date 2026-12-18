@@ -671,3 +671,59 @@ func TestLangfuseTriageRemoteV2AndV1Fallback(t *testing.T) {
 		})
 	}
 }
+
+func TestLangfuseProgressCallback(t *testing.T) {
+	pub, sec := lfTestKeys()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path == "/api/public/observations" {
+			page := r.URL.Query().Get("page")
+			switch page {
+			case "1":
+				_, _ = w.Write([]byte(`{"data":[{"id":"p1","traceId":"tr-prog","type":"SPAN","name":"s1","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":100,"totalItems":2,"totalPages":2}}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":[{"id":"p2","traceId":"tr-prog","type":"SPAN","name":"s2","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":2,"limit":100,"totalItems":2,"totalPages":2}}`))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []FetchProgress
+	ctx := WithProgress(context.Background(), func(p FetchProgress) {
+		mu.Lock()
+		events = append(events, p)
+		mu.Unlock()
+	})
+	headers, err := conn.FetchHeaders(ctx, "tr-prog")
+	if err != nil {
+		t.Fatalf("FetchHeaders: %v", err)
+	}
+	if len(headers) != 2 {
+		t.Fatalf("got %d headers, want 2", len(headers))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 2 {
+		t.Fatalf("expected >= 2 progress updates, got %d", len(events))
+	}
+	if events[len(events)-1].TotalPages != 2 || events[len(events)-1].Percent < 50 {
+		t.Fatalf("unexpected final progress event: %+v", events[len(events)-1])
+	}
+}

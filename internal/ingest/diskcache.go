@@ -159,6 +159,16 @@ func (c *CachedConnector) FetchHeaders(ctx context.Context, traceID string) ([]m
 			return nil, err
 		}
 		if hit {
+			ReportProgress(ctx, FetchProgress{
+				Phase:        "cached",
+				TraceID:      traceID,
+				Backend:      c.inner.Name(),
+				SpansFetched: len(headers),
+				TotalSpans:   len(headers),
+				Percent:      100,
+				CacheHit:     true,
+				Message:      fmt.Sprintf("Loaded %d spans from local cache", len(headers)),
+			})
 			return headers, nil
 		}
 	}

@@ -294,6 +294,7 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 		}
 	}
 
+	pagesFetched := 0
 	for {
 		pageHeaders, meta, err := c.fetchV2PageAIMD(ctx, traceID, fields, cursor, from, to)
 		if err != nil {
@@ -304,7 +305,18 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 			}
 			return nil, lfWrapPartial(len(headers), err)
 		}
+		pagesFetched++
 		headers = append(headers, pageHeaders...)
+		ReportProgress(ctx, FetchProgress{
+			Phase:        "fetching",
+			TraceID:      traceID,
+			Backend:      c.Name(),
+			SpansFetched: len(headers),
+			PagesFetched: pagesFetched,
+			Percent:      -1,
+			PageSize:     c.aimd.v2Limit(),
+			Message:      fmt.Sprintf("Page %d · %d spans fetched", pagesFetched, len(headers)),
+		})
 		nextCursor := meta.Cursor
 		if ckpt != nil {
 			state := lfCheckpoint{
@@ -338,6 +350,7 @@ func (c *LangfuseConnector) fetchHeadersV1WithCheckpoint(ctx context.Context, tr
 	if err != nil {
 		return nil, err
 	}
+	ReportProgress(ctx, lfV1Progress(traceID, 1, meta.TotalPages, len(page1), meta.TotalItems, usedLimit))
 	if meta.TotalItems > lfV1ShardThreshold {
 		sharded, ok, err := c.fetchHeadersV1Sharded(ctx, traceID, page1, meta.TotalItems, ckpt)
 		if err != nil {
@@ -398,6 +411,10 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 
 	var firstErr error
 	var errOnce sync.Once
+	var pagesDone atomic.Int64
+	var spansDone atomic.Int64
+	pagesDone.Store(1)
+	spansDone.Store(int64(len(page1)))
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -407,7 +424,7 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 				if childCtx.Err() != nil {
 					return
 				}
-				hdrs, _, _, err := c.fetchV1PageAIMD(childCtx, traceID, p, from, to)
+				hdrs, meta, usedLim, err := c.fetchV1PageAIMD(childCtx, traceID, p, from, to)
 				if err != nil {
 					errOnce.Do(func() {
 						firstErr = err
@@ -416,6 +433,9 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 					return
 				}
 				pageResults[p-1] = hdrs
+				doneP := int(pagesDone.Add(1))
+				doneS := int(spansDone.Add(int64(len(hdrs))))
+				ReportProgress(ctx, lfV1Progress(traceID, doneP, totalPages, doneS, meta.TotalItems, usedLim))
 			}
 		}()
 	}

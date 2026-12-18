@@ -126,6 +126,8 @@ const state = {
   connectBackend: 'langfuse',
   remoteTraces: [],
   remoteTracesFilter: '',
+  loadAbortCtrl: null,
+  loadPollTimer: null,
 };
 
 const dom = {};
@@ -1911,6 +1913,54 @@ function renderTracePicker() {
   dom.tracePickerList.replaceChildren(frag);
 }
 
+function renderLoadProgress(prog, startedAtMs) {
+  if (!dom.traceLoadProgress) return;
+  const elapsedSec = Math.max(0, Math.round(((prog?.elapsed_ms ?? (Date.now() - startedAtMs)) || 0) / 1000));
+  const pct = typeof prog?.percent === 'number' ? prog.percent : -1;
+
+  if (dom.traceLoadMessage) {
+    dom.traceLoadMessage.textContent = prog?.message || 'Fetching trace headers…';
+  }
+  if (dom.traceLoadPct) {
+    dom.traceLoadPct.textContent = pct >= 0 ? `${pct}%` : `${elapsedSec}s`;
+  }
+  if (dom.traceLoadFill) {
+    if (pct >= 0) {
+      dom.traceLoadFill.classList.remove('indeterminate');
+      dom.traceLoadFill.style.width = `${Math.min(100, Math.max(2, pct))}%`;
+    } else {
+      dom.traceLoadFill.classList.add('indeterminate');
+      dom.traceLoadFill.style.width = '';
+    }
+  }
+  if (dom.traceLoadMeta) {
+    const parts = [];
+    if (prog?.pages_fetched > 0) {
+      parts.push(prog.total_pages > 0 ? `Pages: ${prog.pages_fetched}/${prog.total_pages}` : `Pages: ${prog.pages_fetched}`);
+    }
+    if (prog?.spans_fetched > 0) {
+      parts.push(prog.total_spans > 0 ? `Spans: ${prog.spans_fetched.toLocaleString()}/${prog.total_spans.toLocaleString()}` : `Spans: ${prog.spans_fetched.toLocaleString()}`);
+    }
+    if (prog?.page_size > 0) {
+      parts.push(`Page size: ${prog.page_size}`);
+    }
+    parts.push(`Elapsed: ${elapsedSec}s`);
+    if (elapsedSec >= 5 && !prog?.cache_hit) {
+      parts.push('Upstream backend is taking time — still fetching…');
+    }
+    dom.traceLoadMeta.textContent = parts.join(' · ');
+  }
+}
+
+function stopLoadProgressPolling() {
+  if (state.loadPollTimer) {
+    clearInterval(state.loadPollTimer);
+    state.loadPollTimer = null;
+  }
+  state.loadAbortCtrl = null;
+  if (dom.traceLoadProgress) dom.traceLoadProgress.classList.add('hidden');
+}
+
 async function loadRemoteTrace(traceId) {
   const id = String(traceId || '').trim();
   if (!id) {
@@ -1918,6 +1968,13 @@ async function loadRemoteTrace(traceId) {
     return;
   }
   setConnectError('');
+  if (state.loadAbortCtrl) {
+    state.loadAbortCtrl.abort();
+  }
+  const ctrl = new AbortController();
+  state.loadAbortCtrl = ctrl;
+  const startedAtMs = Date.now();
+
   if (dom.traceIdLoadBtn) {
     dom.traceIdLoadBtn.disabled = true;
     dom.traceIdLoadBtn.textContent = 'Loading…';
@@ -1925,12 +1982,35 @@ async function loadRemoteTrace(traceId) {
   dom.tracePickerList?.querySelectorAll('button').forEach((b) => {
     b.disabled = true;
   });
-  showBanner(`Loading trace ${id}… (large traces paginate automatically)`);
+  if (dom.traceLoadProgress) {
+    dom.traceLoadProgress.classList.remove('hidden');
+    renderLoadProgress({ message: `Connecting for trace ${id}…`, percent: -1, elapsed_ms: 0 }, startedAtMs);
+  }
+
+  let pollInFlight = false;
+  state.loadPollTimer = setInterval(async () => {
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const prog = await apiFetch('/api/traces/progress');
+      if (prog && (prog.active || prog.trace_id === id)) {
+        renderLoadProgress(prog, startedAtMs);
+      } else {
+        renderLoadProgress({ message: `Fetching trace ${id}…`, percent: -1 }, startedAtMs);
+      }
+    } catch (_) {
+      renderLoadProgress({ message: `Fetching trace ${id}…`, percent: -1 }, startedAtMs);
+    } finally {
+      pollInFlight = false;
+    }
+  }, 350);
+
   try {
     const summary = await apiFetch('/api/traces/load', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trace_id: id }),
+      signal: ctrl.signal,
     });
     state.activeEpisodeId = null;
     state.flameMode = 'time';
@@ -1940,13 +2020,20 @@ async function loadRemoteTrace(traceId) {
     state.flowLoadedKey = null;
     state.connection.has_trace = (summary.span_count || 0) > 0;
     state.connection.trace_id = id;
+    stopLoadProgressPolling();
     closeConnectModal();
     closeInspector();
     await loadAll();
     showBanner(`Loaded trace ${id} (${summary.span_count || 0} spans)`);
   } catch (err) {
-    setConnectError(`Failed to load trace ${id}: ${err.message}`);
+    stopLoadProgressPolling();
+    if (err && err.name === 'AbortError') {
+      showBanner(`Canceled loading trace ${id}`);
+    } else {
+      setConnectError(`Failed to load trace ${id}: ${err.message}`);
+    }
   } finally {
+    stopLoadProgressPolling();
     if (dom.traceIdLoadBtn) {
       dom.traceIdLoadBtn.disabled = false;
       dom.traceIdLoadBtn.textContent = 'Load Trace';
@@ -2102,6 +2189,11 @@ function bindEvents() {
   if (dom.traceIdLoadBtn) {
     dom.traceIdLoadBtn.addEventListener('click', () => loadRemoteTrace(dom.traceIdInput?.value));
   }
+  if (dom.traceLoadCancel) {
+    dom.traceLoadCancel.addEventListener('click', () => {
+      if (state.loadAbortCtrl) state.loadAbortCtrl.abort();
+    });
+  }
   if (dom.traceIdInput) {
     dom.traceIdInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -2202,6 +2294,12 @@ function cacheDom() {
   dom.tracePickerSection = $('trace-picker-section');
   dom.traceIdInput = $('trace-id-input');
   dom.traceIdLoadBtn = $('trace-id-load-btn');
+  dom.traceLoadProgress = $('trace-load-progress');
+  dom.traceLoadMessage = $('trace-load-message');
+  dom.traceLoadPct = $('trace-load-pct');
+  dom.traceLoadCancel = $('trace-load-cancel');
+  dom.traceLoadFill = $('trace-load-fill');
+  dom.traceLoadMeta = $('trace-load-meta');
   dom.traceFilterInput = $('trace-filter-input');
   dom.tracePickerList = $('trace-picker-list');
   dom.connectUploadBtn = $('connect-upload-btn');

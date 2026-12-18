@@ -228,7 +228,15 @@ func (c *LangfuseConnector) fetchV2PageAIMD(ctx context.Context, traceID, fields
 		if !lfIsShrinkableErr(ctx, err) {
 			return nil, lfPageMeta{}, err
 		}
-		_, wasAtFloor := c.aimd.onShrinkV2()
+		nextLim, wasAtFloor := c.aimd.onShrinkV2()
+		ReportProgress(ctx, FetchProgress{
+			Phase:    "fetching",
+			TraceID:  traceID,
+			Backend:  c.Name(),
+			Percent:  -1,
+			PageSize: nextLim,
+			Message:  fmt.Sprintf("Upstream slow/504 — retrying with page size %d", nextLim),
+		})
 		if wasAtFloor {
 			floorFailures++
 			if floorFailures >= lfAIMDMaxFloorFailures {
@@ -262,7 +270,15 @@ func (c *LangfuseConnector) fetchV1PageAIMD(ctx context.Context, traceID string,
 		if !lfIsShrinkableErr(ctx, err) {
 			return nil, lfPageMeta{}, limit, err
 		}
-		_, wasAtFloor := c.aimd.onShrinkV1()
+		nextLim, wasAtFloor := c.aimd.onShrinkV1()
+		ReportProgress(ctx, FetchProgress{
+			Phase:    "fetching",
+			TraceID:  traceID,
+			Backend:  c.Name(),
+			Percent:  -1,
+			PageSize: nextLim,
+			Message:  fmt.Sprintf("Upstream slow/504 — retrying with page size %d", nextLim),
+		})
 		if wasAtFloor {
 			floorFailures++
 			if floorFailures >= lfAIMDMaxFloorFailures {
@@ -304,6 +320,7 @@ func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID strin
 		if meta.TotalPages > 0 {
 			totalPages = meta.TotalPages
 		}
+		ReportProgress(ctx, lfV1Progress(traceID, page, totalPages, len(headers), meta.TotalItems, usedLimit))
 		nextPage := page + 1
 		if ckpt != nil {
 			state := lfCheckpoint{
@@ -333,6 +350,37 @@ func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID strin
 		headers = lfDedupeHeaders(headers)
 	}
 	return headers, nil
+}
+
+func lfV1Progress(traceID string, pagesFetched, totalPages, spansFetched, totalSpans, pageSize int) FetchProgress {
+	pct := -1
+	msg := fmt.Sprintf("Page %d · %d spans fetched", pagesFetched, spansFetched)
+	if totalPages > 0 {
+		pct = (pagesFetched * 100) / totalPages
+		if pct < 1 {
+			pct = 1
+		}
+		if pct > 99 {
+			pct = 99
+		}
+		if totalSpans > 0 {
+			msg = fmt.Sprintf("Page %d / %d · %d / %d spans", pagesFetched, totalPages, spansFetched, totalSpans)
+		} else {
+			msg = fmt.Sprintf("Page %d / %d · %d spans", pagesFetched, totalPages, spansFetched)
+		}
+	}
+	return FetchProgress{
+		Phase:        "fetching",
+		TraceID:      traceID,
+		Backend:      "langfuse",
+		SpansFetched: spansFetched,
+		TotalSpans:   totalSpans,
+		PagesFetched: pagesFetched,
+		TotalPages:   totalPages,
+		Percent:      pct,
+		PageSize:     pageSize,
+		Message:      msg,
+	}
 }
 
 // FetchHeadersWindow pulls span headers strictly within a bounded [from, to] time window.

@@ -789,3 +789,106 @@ func TestConnectLangfuseCHAndSecurityNonLeakage(t *testing.T) {
 		t.Fatalf("disconnect+forget status=%d body=%s", forgetRec.Code, forgetRec.Body.String())
 	}
 }
+
+func TestHandleLoadProgressEndpoint(t *testing.T) {
+	lfPub := synthCred("pub", "3011")
+	lfSec := synthCred("sec", "3022")
+	page2Entered := make(chan struct{})
+	releasePage2 := make(chan struct{})
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/traces":
+			_, _ = w.Write([]byte(`{"data":[{"id":"tr-prog-ui","name":"prog","timestamp":"2026-03-10T10:00:00Z"}]}`))
+		case "/api/public/v2/observations":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/public/observations":
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"o1","traceId":"tr-prog-ui","type":"SPAN","name":"s1","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":100,"totalItems":2,"totalPages":2}}`))
+				return
+			}
+			close(page2Entered)
+			<-releasePage2
+			_, _ = w.Write([]byte(`{"data":[{"id":"o2","traceId":"tr-prog-ui","type":"SPAN","name":"s2","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":2,"limit":100,"totalItems":2,"totalPages":2}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Unauthenticated request to /api/traces/progress must return 401.
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /api/traces/progress = %d, want 401", unauthRec.Code)
+	}
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	connRec := postJSON("/api/connect", connectRequest{
+		Backend:   "langfuse",
+		BaseURL:   mock.URL,
+		PublicKey: lfPub,
+		SecretKey: lfSec,
+	})
+	if connRec.Code != http.StatusOK {
+		t.Fatalf("connect status=%d body=%s", connRec.Code, connRec.Body.String())
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postJSON("/api/traces/load", loadTraceRequest{TraceID: "tr-prog-ui"})
+	}()
+
+	<-page2Entered
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	if progRec.Code != http.StatusOK || progRec.Header().Get("Cache-Control") != "no-store" {
+		close(releasePage2)
+		t.Fatalf("progress code=%d cc=%q", progRec.Code, progRec.Header().Get("Cache-Control"))
+	}
+	var snap loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &snap); err != nil {
+		close(releasePage2)
+		t.Fatalf("decode progress: %v", err)
+	}
+	if !snap.Active || snap.TraceID != "tr-prog-ui" || snap.PagesFetched < 1 || snap.TotalPages != 2 || snap.Percent <= 0 {
+		close(releasePage2)
+		t.Fatalf("expected active in-flight progress snapshot, got %+v", snap)
+	}
+
+	close(releasePage2)
+	loadRec := <-done
+	if loadRec.Code != http.StatusOK {
+		t.Fatalf("load status=%d body=%s", loadRec.Code, loadRec.Body.String())
+	}
+
+	afterRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(afterRec, progReq)
+	var after loadProgressState
+	if err := json.Unmarshal(afterRec.Body.Bytes(), &after); err != nil {
+		t.Fatalf("decode final progress: %v", err)
+	}
+	if after.Active || after.Phase != "done" || after.Percent != 100 {
+		t.Fatalf("expected completed progress snapshot, got %+v", after)
+	}
+}

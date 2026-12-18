@@ -62,6 +62,13 @@ type loadTraceRequest struct {
 	TraceID string `json:"trace_id"`
 }
 
+type loadProgressState struct {
+	Active    bool  `json:"active"`
+	ElapsedMs int64 `json:"elapsed_ms"`
+	ingest.FetchProgress
+	startedAt time.Time
+}
+
 func (s *Server) handleConnection(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !requireMethod(w, r, http.MethodGet) {
@@ -311,13 +318,41 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), loadTraceTimeout)
 	defer cancel()
-	headers, err := conn.FetchHeaders(ctx, traceID)
+
+	s.startLoadProgress(traceID, conn.Name())
+	loadDonePhase := "error"
+	loadDonePct := 0
+	loadDoneMsg := ""
+	defer func() {
+		s.finishLoadProgress(loadDonePhase, loadDonePct, loadDoneMsg)
+	}()
+
+	progCtx := ingest.WithProgress(ctx, func(p ingest.FetchProgress) {
+		s.updateLoadProgress(p)
+	})
+	headers, err := conn.FetchHeaders(progCtx, traceID)
 	if err != nil {
+		if ctx.Err() != nil {
+			loadDonePhase = "canceled"
+			loadDoneMsg = "Trace load canceled"
+		} else {
+			loadDoneMsg = sanitizeUpstreamError(err)
+		}
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to fetch trace headers: %s", sanitizeUpstreamError(err)))
 		return
 	}
+	s.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		TraceID:      traceID,
+		Backend:      conn.Name(),
+		SpansFetched: len(headers),
+		TotalSpans:   len(headers),
+		Percent:      95,
+		Message:      fmt.Sprintf("Indexing %d spans…", len(headers)),
+	})
 	tr, err := profiler.NewTrace(traceID, conn.Name(), headers)
 	if err != nil {
+		loadDoneMsg = err.Error()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -338,7 +373,101 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	summary := profiler.Triage(tr, s.profilerConfig())
+	loadDonePhase = "done"
+	loadDonePct = 100
+	loadDoneMsg = fmt.Sprintf("Loaded %d spans", len(headers))
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleLoadProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	s.loadMu.RLock()
+	snap := s.loadProg
+	s.loadMu.RUnlock()
+	if snap.Active && !snap.startedAt.IsZero() {
+		snap.ElapsedMs = time.Since(snap.startedAt).Milliseconds()
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) startLoadProgress(traceID, backend string) {
+	s.loadMu.Lock()
+	s.loadProg = loadProgressState{
+		Active:    true,
+		startedAt: time.Now(),
+		FetchProgress: ingest.FetchProgress{
+			Phase:   "fetching",
+			TraceID: traceID,
+			Backend: backend,
+			Percent: -1,
+			Message: "Contacting backend…",
+		},
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Server) updateLoadProgress(p ingest.FetchProgress) {
+	s.loadMu.Lock()
+	if !s.loadProg.Active {
+		s.loadMu.Unlock()
+		return
+	}
+	if p.Phase != "" {
+		s.loadProg.Phase = p.Phase
+	}
+	if p.TraceID != "" {
+		s.loadProg.TraceID = p.TraceID
+	}
+	if p.Backend != "" {
+		s.loadProg.Backend = p.Backend
+	}
+	if p.SpansFetched > 0 {
+		s.loadProg.SpansFetched = p.SpansFetched
+	}
+	if p.TotalSpans > 0 {
+		s.loadProg.TotalSpans = p.TotalSpans
+	}
+	if p.PagesFetched > 0 {
+		s.loadProg.PagesFetched = p.PagesFetched
+	}
+	if p.TotalPages > 0 {
+		s.loadProg.TotalPages = p.TotalPages
+	}
+	if p.Percent >= 0 {
+		s.loadProg.Percent = p.Percent
+	}
+	if p.PageSize > 0 {
+		s.loadProg.PageSize = p.PageSize
+	}
+	if p.Message != "" {
+		s.loadProg.Message = p.Message
+	}
+	if p.CacheHit {
+		s.loadProg.CacheHit = true
+	}
+	if !s.loadProg.startedAt.IsZero() {
+		s.loadProg.ElapsedMs = time.Since(s.loadProg.startedAt).Milliseconds()
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Server) finishLoadProgress(phase string, pct int, msg string) {
+	s.loadMu.Lock()
+	s.loadProg.Active = false
+	s.loadProg.Phase = phase
+	if pct >= 0 {
+		s.loadProg.Percent = pct
+	}
+	if msg != "" {
+		s.loadProg.Message = msg
+	}
+	if !s.loadProg.startedAt.IsZero() {
+		s.loadProg.ElapsedMs = time.Since(s.loadProg.startedAt).Milliseconds()
+	}
+	s.loadMu.Unlock()
 }
 
 func (s *Server) connectionSnapshot(traces []ingest.TraceMeta) connectionResponse {

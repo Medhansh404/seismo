@@ -186,26 +186,41 @@ func (d *Dispatcher) callTriage(ctx context.Context, raw json.RawMessage) CallTo
 	if err != nil {
 		return errorResult(err.Error())
 	}
-	if args.Fast && d.usesConnector(args.sourceArgs) {
+	if d.usesConnector(args.sourceArgs) {
 		conn, traceID, _, err := d.resolveConnector(args.sourceArgs)
 		if err != nil {
 			return errorResult(err.Error())
 		}
 		if rt, ok := conn.(ingest.RemoteTriager); ok {
-			summary, err := rt.TriageRemote(ctx, traceID, ingest.RemoteTriageOptions{
-				IdleGapThreshold: pcfg.IdleGapThreshold,
-			})
-			if err != nil {
-				return errorResult(err.Error())
+			autoNote := ""
+			useFast := args.Fast
+			if !useFast {
+				if estConn, ok := conn.(ingest.TraceEstimator); ok {
+					if est, eerr := estConn.EstimateFetch(ctx, traceID); eerr == nil && est.APIMode == "v1" && (est.TotalPages > 50 || est.Estimated > time.Minute) {
+						useFast = true
+						autoNote = fmt.Sprintf("note: auto-fast mode (full v1 pull ~%s for %d spans); call slice(span_id=...) on bookmarked spans.", est.Estimated.Round(time.Second), est.TotalSpans)
+					}
+				}
 			}
-			if strings.EqualFold(strings.TrimSpace(args.Format), "json") {
-				return jsonResult(summary)
+			if useFast {
+				summary, err := rt.TriageRemote(ctx, traceID, ingest.RemoteTriageOptions{
+					IdleGapThreshold: pcfg.IdleGapThreshold,
+				})
+				if err != nil {
+					return errorResult(err.Error())
+				}
+				if strings.EqualFold(strings.TrimSpace(args.Format), "json") {
+					return jsonResult(summary)
+				}
+				out := profiler.FormatTriageCompact(summary)
+				if summary.Approximate && !strings.Contains(out, "[approximate]") {
+					out = strings.TrimRight(out, "\n") + "\n[approximate]"
+				}
+				if autoNote != "" {
+					out = strings.TrimRight(out, "\n") + "\n" + autoNote
+				}
+				return textResult(out)
 			}
-			out := profiler.FormatTriageCompact(summary)
-			if summary.Approximate && !strings.Contains(out, "[approximate]") {
-				out = strings.TrimRight(out, "\n") + "\n[approximate]"
-			}
-			return textResult(out)
 		}
 	}
 	tr, err := d.loadTrace(ctx, args.sourceArgs)
@@ -561,9 +576,10 @@ func buildConnector(backend, baseURL string) (ingest.Connector, error) {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "langfuse":
 		return ingest.NewLangfuseConnector(ingest.LangfuseConfig{
-			BaseURL:   firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL")),
-			PublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
-			SecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
+			BaseURL:       firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL")),
+			PublicKey:     os.Getenv("LANGFUSE_PUBLIC_KEY"),
+			SecretKey:     os.Getenv("LANGFUSE_SECRET_KEY"),
+			CheckpointDir: ingest.DefaultCheckpointDir(),
 		})
 	case "langsmith":
 		return ingest.NewLangSmithConnector(ingest.LangSmithConfig{

@@ -28,9 +28,6 @@ const (
 	lfAIMDGrowAfterSuccesses = 5
 	lfAIMDGrowFactor         = 1.25
 	lfAIMDMaxBackoff         = 5 * time.Second
-	lfV1ShardThreshold       = 2000
-	lfV1MinWindow            = time.Second
-	lfV1MaxExpandSteps       = 14
 )
 
 var (
@@ -116,6 +113,9 @@ func (a *lfAIMD) onSuccessV1() {
 	if a.v1Successes >= lfAIMDGrowAfterSuccesses {
 		a.v1Successes = 0
 		a.v1Cur = lfGrowLimit(a.v1Cur, lfPageLimit)
+		if a.v1Workers < lfMaxConcurrentPages {
+			a.v1Workers++
+		}
 	}
 }
 
@@ -185,15 +185,20 @@ func lfAIMDBackoff(attempt int) time.Duration {
 	return d
 }
 
-func lfWrapPartial(fetched int, err error) error {
-	if err == nil || fetched <= 0 {
+func lfWrapPartial(headers []model.SpanHeader, totalSpans int, err error) error {
+	if err == nil || len(headers) == 0 {
 		return err
 	}
 	var partial *PartialFetchError
 	if errors.As(err, &partial) {
 		return err
 	}
-	return &PartialFetchError{Fetched: fetched, Cause: err}
+	return &PartialFetchError{
+		Fetched:    len(headers),
+		TotalSpans: totalSpans,
+		Headers:    headers,
+		Cause:      err,
+	}
 }
 
 func (c *LangfuseConnector) sleep(ctx context.Context, d time.Duration) error {
@@ -291,12 +296,14 @@ func (c *LangfuseConnector) fetchV1PageAIMD(ctx context.Context, traceID string,
 	}
 }
 
-func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID string, prefix []model.SpanHeader, startPage, totalPages, pageLimit int, from, to time.Time, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
+func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID string, prefix []model.SpanHeader, startPage, totalPages, totalSpans, pageLimit int, from, to time.Time, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
 	headers := prefix
 	if pageLimit <= 0 {
 		pageLimit = c.aimd.v1Limit()
 	}
 	needDedup := len(prefix) > 0 || !from.IsZero() || !to.IsZero()
+	startedAt := time.Now()
+	pagesThisRun := 0
 
 	for page := startPage; ; {
 		if totalPages > 0 && page > totalPages {
@@ -310,28 +317,44 @@ func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID strin
 		}
 		pageHeaders, meta, usedLimit, err := c.fetchV1PageAIMD(ctx, traceID, page, from, to)
 		if err != nil {
-			return nil, lfWrapPartial(len(headers), err)
+			out := headers
+			if needDedup {
+				out = lfDedupeHeaders(out)
+			}
+			return nil, lfWrapPartial(out, totalSpans, err)
 		}
 		if usedLimit != pageLimit {
 			pageLimit = usedLimit
 			needDedup = true
 		}
 		headers = append(headers, pageHeaders...)
+		pagesThisRun++
 		if meta.TotalPages > 0 {
 			totalPages = meta.TotalPages
 		}
-		ReportProgress(ctx, lfV1Progress(traceID, page, totalPages, len(headers), meta.TotalItems, usedLimit))
+		if meta.TotalItems > 0 {
+			totalSpans = meta.TotalItems
+		}
+		etaSec := 0
+		if rem := totalPages - page; rem > 0 && pagesThisRun > 0 {
+			elapsed := time.Since(startedAt).Seconds()
+			if elapsed > 0 {
+				etaSec = int((elapsed / float64(pagesThisRun)) * float64(rem))
+			}
+		}
+		ReportProgress(ctx, lfV1Progress(traceID, page, totalPages, len(headers), totalSpans, usedLimit, etaSec))
 		nextPage := page + 1
 		if ckpt != nil {
 			state := lfCheckpoint{
 				Mode:       "v1",
 				NextPage:   nextPage,
 				TotalPages: totalPages,
+				TotalSpans: totalSpans,
 				PageSize:   usedLimit,
 				Count:      len(headers),
 			}
 			if err := ckpt.appendPage(pageHeaders, state); err != nil {
-				return nil, lfWrapPartial(len(headers), err)
+				return nil, lfWrapPartial(headers, totalSpans, err)
 			}
 		}
 		if len(pageHeaders) == 0 {
@@ -352,7 +375,7 @@ func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID strin
 	return headers, nil
 }
 
-func lfV1Progress(traceID string, pagesFetched, totalPages, spansFetched, totalSpans, pageSize int) FetchProgress {
+func lfV1Progress(traceID string, pagesFetched, totalPages, spansFetched, totalSpans, pageSize, etaSec int) FetchProgress {
 	pct := -1
 	msg := fmt.Sprintf("Page %d · %d spans fetched", pagesFetched, spansFetched)
 	if totalPages > 0 {
@@ -379,6 +402,7 @@ func lfV1Progress(traceID string, pagesFetched, totalPages, spansFetched, totalS
 		TotalPages:   totalPages,
 		Percent:      pct,
 		PageSize:     pageSize,
+		ETASeconds:   etaSec,
 		Message:      msg,
 	}
 }
@@ -422,134 +446,56 @@ func (c *LangfuseConnector) fetchV1WindowPages(ctx context.Context, traceID stri
 		if meta.TotalPages <= 0 && len(page1) < usedLimit {
 			return page1, nil
 		}
-		return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, usedLimit, from, to, nil)
+		return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, meta.TotalItems, usedLimit, from, to, nil)
 	}
-	return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, usedLimit, from, to)
+	return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, meta.TotalItems, usedLimit, from, to, map[int]struct{}{1: {}}, nil)
 }
 
-func (c *LangfuseConnector) fetchHeadersV1Sharded(ctx context.Context, traceID string, page1 []model.SpanHeader, totalItems int, ckpt *lfCheckpointStore) ([]model.SpanHeader, bool, error) {
-	minT, maxT := lfTimeBounds(page1)
-	if minT.IsZero() || maxT.IsZero() {
-		return nil, false, nil
+// EstimateFetch probes trace size and API mode with a lightweight 1-row request.
+func (c *LangfuseConnector) EstimateFetch(ctx context.Context, traceID string) (TraceEstimate, error) {
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" {
+		return TraceEstimate{}, errors.New("trace_id is required")
 	}
-	low, high, err := c.expandV1TimeBounds(ctx, traceID, minT, maxT)
+	if c.apiMode.Load() != lfAPIModeV1 {
+		q := url.Values{}
+		q.Set("traceId", traceID)
+		q.Set("fields", "core")
+		q.Set("limit", "1")
+		_, _, err := c.fetchObservationPage(ctx, "/api/public/v2/observations?"+q.Encode(), traceID)
+		if err == nil {
+			c.apiMode.Store(lfAPIModeV2)
+			return TraceEstimate{APIMode: "v2"}, nil
+		}
+		if !lfIsUnsupportedEndpoint(err) {
+			return TraceEstimate{}, err
+		}
+		c.apiMode.Store(lfAPIModeV1)
+	}
+	_, meta, err := c.fetchV1Page(ctx, traceID, 1, 1, time.Time{}, time.Time{})
 	if err != nil {
-		return nil, false, err
+		return TraceEstimate{}, err
 	}
-
-	var all []model.SpanHeader
-	seen := make(map[string]struct{}, totalItems)
-	appendUnique := func(batch []model.SpanHeader) error {
-		unique := make([]model.SpanHeader, 0, len(batch))
-		for _, h := range batch {
-			if h.SpanID != "" {
-				if _, dup := seen[h.SpanID]; dup {
-					continue
-				}
-				seen[h.SpanID] = struct{}{}
-			}
-			unique = append(unique, h)
-		}
-		if len(unique) == 0 {
-			return nil
-		}
-		all = append(all, unique...)
-		if ckpt != nil {
-			state := lfCheckpoint{
-				Mode:     "v1",
-				PageSize: c.aimd.v1Limit(),
-				Count:    len(all),
-			}
-			if err := ckpt.appendPage(unique, state); err != nil {
-				return lfWrapPartial(len(all), err)
-			}
-		}
-		return nil
+	totalSpans := meta.TotalItems
+	pageSize := c.aimd.v1Limit()
+	if pageSize <= 0 {
+		pageSize = lfPageLimit
 	}
-
-	var bisect func(from, to time.Time, knownTotal int) error
-	bisect = func(from, to time.Time, knownTotal int) error {
-		count := knownTotal
-		if count < 0 {
-			meta, err := c.probeV1WindowCount(ctx, traceID, from, to)
-			if err != nil {
-				return lfWrapPartial(len(all), err)
-			}
-			count = meta.TotalItems
-		}
-		if count == 0 {
-			return nil
-		}
-		if count <= lfV1ShardThreshold || to.Sub(from) <= lfV1MinWindow {
-			batch, err := c.fetchV1WindowPages(ctx, traceID, from, to)
-			if err != nil {
-				return lfWrapPartial(len(all), err)
-			}
-			return appendUnique(batch)
-		}
-		mid := from.Add(to.Sub(from) / 2)
-		if err := bisect(from, mid, -1); err != nil {
-			return err
-		}
-		return bisect(mid, to, -1)
+	totalPages := 0
+	if totalSpans > 0 {
+		totalPages = (totalSpans + pageSize - 1) / pageSize
 	}
-
-	if err := bisect(low, high, totalItems); err != nil {
-		return nil, false, err
+	workers := c.aimd.v1Concurrency()
+	if workers < 1 {
+		workers = 1
 	}
-	return all, true, nil
-}
-
-func (c *LangfuseConnector) expandV1TimeBounds(ctx context.Context, traceID string, minT, maxT time.Time) (time.Time, time.Time, error) {
-	low := minT
-	step := time.Minute
-	for i := 0; i < lfV1MaxExpandSteps; i++ {
-		meta, err := c.probeV1WindowCount(ctx, traceID, time.Time{}, low.Add(-time.Millisecond))
-		if err != nil {
-			return time.Time{}, time.Time{}, err
-		}
-		if meta.TotalItems == 0 {
-			break
-		}
-		low = low.Add(-step)
-		step *= 2
-	}
-
-	high := maxT.Add(time.Second)
-	step = time.Minute
-	for i := 0; i < lfV1MaxExpandSteps; i++ {
-		meta, err := c.probeV1WindowCount(ctx, traceID, high, time.Time{})
-		if err != nil {
-			return time.Time{}, time.Time{}, err
-		}
-		if meta.TotalItems == 0 {
-			break
-		}
-		high = high.Add(step)
-		step *= 2
-	}
-	return low, high, nil
-}
-
-func (c *LangfuseConnector) probeV1WindowCount(ctx context.Context, traceID string, from, to time.Time) (lfPageMeta, error) {
-	_, meta, err := c.fetchV1Page(ctx, traceID, 1, 1, from, to)
-	return meta, err
-}
-
-func lfTimeBounds(headers []model.SpanHeader) (time.Time, time.Time) {
-	var minT, maxT time.Time
-	for _, h := range headers {
-		if h.StartTime.IsZero() {
-			continue
-		}
-		if minT.IsZero() || h.StartTime.Before(minT) {
-			minT = h.StartTime
-		}
-		if maxT.IsZero() || h.StartTime.After(maxT) {
-			maxT = h.StartTime
-		}
-	}
-	return minT, maxT
+	est := time.Duration((totalPages*20)/workers) * time.Second
+	return TraceEstimate{
+		TotalSpans: totalSpans,
+		TotalPages: totalPages,
+		Estimated:  est,
+		APIMode:    "v1",
+	}, nil
 }
 
 func lfDedupeHeaders(headers []model.SpanHeader) []model.SpanHeader {
@@ -571,19 +517,31 @@ func lfDedupeHeaders(headers []model.SpanHeader) []model.SpanHeader {
 }
 
 type lfCheckpoint struct {
-	Mode       string `json:"mode"`
-	Cursor     string `json:"cursor,omitempty"`
-	NextPage   int    `json:"next_page,omitempty"`
-	TotalPages int    `json:"total_pages,omitempty"`
-	PageSize   int    `json:"page_size,omitempty"`
-	Count      int    `json:"count"`
-	Fields     string `json:"fields,omitempty"`
+	Mode           string `json:"mode"`
+	Cursor         string `json:"cursor,omitempty"`
+	NextPage       int    `json:"next_page,omitempty"`
+	TotalPages     int    `json:"total_pages,omitempty"`
+	TotalSpans     int    `json:"total_spans,omitempty"`
+	PageSize       int    `json:"page_size,omitempty"`
+	Count          int    `json:"count"`
+	Fields         string `json:"fields,omitempty"`
+	CompletedPages []int  `json:"completed_pages,omitempty"`
 }
 
 type lfCheckpointStore struct {
+	mu        sync.Mutex
 	dir       string
 	jsonlPath string
 	ckptPath  string
+}
+
+// DefaultCheckpointDir returns the default user-scoped checkpoint directory for resumable fetches.
+func DefaultCheckpointDir() string {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		return ""
+	}
+	return filepath.Join(base, "seismo", "checkpoints")
 }
 
 func lfCheckpointKey(baseURL, traceID string) string {
@@ -643,6 +601,8 @@ func lfCheckNotSymlink(path string) error {
 }
 
 func (s *lfCheckpointStore) load() ([]model.SpanHeader, *lfCheckpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := lfCheckNotSymlink(s.ckptPath); err != nil {
 		return nil, nil, err
 	}
@@ -691,6 +651,8 @@ func (s *lfCheckpointStore) load() ([]model.SpanHeader, *lfCheckpoint, error) {
 }
 
 func (s *lfCheckpointStore) appendPage(headers []model.SpanHeader, ckpt lfCheckpoint) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := lfCheckNotSymlink(s.jsonlPath); err != nil {
 		return err
 	}
@@ -745,16 +707,23 @@ func (s *lfCheckpointStore) appendPage(headers []model.SpanHeader, ckpt lfCheckp
 }
 
 func (s *lfCheckpointStore) cleanup() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_ = os.Remove(s.jsonlPath)
 	_ = os.Remove(s.ckptPath)
 }
 
+type lfMetricDimension struct {
+	Field string `json:"field"`
+}
+
 type lfMetricsQuery struct {
-	View          string         `json:"view"`
-	Metrics       []lfMetricSpec `json:"metrics"`
-	Filters       []lfV2Filter   `json:"filters"`
-	FromTimestamp string         `json:"fromTimestamp"`
-	ToTimestamp   string         `json:"toTimestamp"`
+	View          string              `json:"view"`
+	Metrics       []lfMetricSpec      `json:"metrics"`
+	Dimensions    []lfMetricDimension `json:"dimensions,omitempty"`
+	Filters       []lfV2Filter        `json:"filters"`
+	FromTimestamp string              `json:"fromTimestamp"`
+	ToTimestamp   string              `json:"toTimestamp"`
 }
 
 type lfMetricSpec struct {
@@ -856,13 +825,118 @@ func (c *LangfuseConnector) TriageRemote(ctx context.Context, traceID string, op
 		})
 	}
 	if errCount > 0 {
-		summary.Anomalies = append(summary.Anomalies, model.AnomalyBookmark{
-			Kind:     model.AnomalyFirstRootError,
-			Summary:  fmt.Sprintf("%d error observations", errCount),
-			Severity: "high",
-		})
+		errSamples := c.fetchSampleObservations(ctx, traceID, "ERROR", "", 5)
+		if len(errSamples) > 0 {
+			limit := len(errSamples)
+			if limit > 3 {
+				limit = 3
+			}
+			for _, h := range errSamples[:limit] {
+				msg := h.Name
+				if h.ErrorSignature != "" {
+					msg = fmt.Sprintf("%s: %s", h.Name, h.ErrorSignature)
+				}
+				summary.Anomalies = append(summary.Anomalies, model.AnomalyBookmark{
+					Kind:      model.AnomalyFirstRootError,
+					SpanID:    h.SpanID,
+					Timestamp: h.StartTime,
+					Summary:   msg,
+					Severity:  "high",
+				})
+			}
+		} else {
+			summary.Anomalies = append(summary.Anomalies, model.AnomalyBookmark{
+				Kind:     model.AnomalyFirstRootError,
+				Summary:  fmt.Sprintf("%d error observations", errCount),
+				Severity: "high",
+			})
+		}
+	}
+
+	if topName, topTokens, topCost := c.queryTopHotspotName(ctx, traceID, fromTS, toTS); topName != "" {
+		hotSamples := c.fetchSampleObservations(ctx, traceID, "", topName, 3)
+		bm := model.AnomalyBookmark{
+			Kind:     model.AnomalyTokenCliff,
+			Summary:  fmt.Sprintf("top hotspot %q (%d tokens, $%.4f)", topName, topTokens, topCost),
+			Severity: "medium",
+		}
+		if len(hotSamples) > 0 {
+			bm.SpanID = hotSamples[0].SpanID
+			bm.Timestamp = hotSamples[0].StartTime
+		}
+		summary.Anomalies = append(summary.Anomalies, bm)
 	}
 	return summary, nil
+}
+
+func (c *LangfuseConnector) queryTopHotspotName(ctx context.Context, traceID, fromTS, toTS string) (string, int64, float64) {
+	q := lfMetricsQuery{
+		View: "observations",
+		Metrics: []lfMetricSpec{
+			{Measure: "totalTokens", Aggregation: "sum"},
+			{Measure: "totalCost", Aggregation: "sum"},
+			{Measure: "count", Aggregation: "count"},
+		},
+		Dimensions: []lfMetricDimension{{Field: "name"}},
+		Filters: []lfV2Filter{
+			{Type: "string", Column: "traceId", Operator: "=", Value: traceID},
+		},
+		FromTimestamp: fromTS,
+		ToTimestamp:   toTS,
+	}
+	rows, err := c.lfQueryMetrics(ctx, q)
+	if err != nil {
+		return "", 0, 0
+	}
+	var bestName string
+	var bestTokens int64
+	var bestCost float64
+	for _, row := range rows {
+		name, _ := row["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		tok := int64(lfMetricFloat(row, "totalTokens_sum", "sum_totalTokens", "totalTokens"))
+		cost := lfClampFloat(lfMetricFloat(row, "totalCost_sum", "sum_totalCost", "totalCost"))
+		if bestName == "" || tok > bestTokens || (tok == bestTokens && cost > bestCost) {
+			bestName = name
+			bestTokens = tok
+			bestCost = cost
+		}
+	}
+	return bestName, bestTokens, bestCost
+}
+
+func (c *LangfuseConnector) fetchSampleObservations(ctx context.Context, traceID, level, name string, limit int) []model.SpanHeader {
+	q := url.Values{}
+	q.Set("traceId", traceID)
+	q.Set("limit", strconv.Itoa(limit))
+	if level != "" {
+		q.Set("level", level)
+	}
+	if name != "" {
+		q.Set("name", name)
+	}
+	if c.apiMode.Load() != lfAPIModeV1 {
+		v2q := url.Values{}
+		for k, v := range q {
+			v2q[k] = v
+		}
+		v2q.Set("fields", "core,basic,time,usage")
+		if hdrs, _, err := c.fetchObservationPage(ctx, "/api/public/v2/observations?"+v2q.Encode(), traceID); err == nil {
+			c.apiMode.Store(lfAPIModeV2)
+			return hdrs
+		} else if lfIsUnsupportedEndpoint(err) {
+			c.apiMode.Store(lfAPIModeV1)
+		}
+	}
+	q.Set("page", "1")
+	hdrs, _, err := c.fetchObservationPage(ctx, "/api/public/observations?"+q.Encode(), traceID)
+	if err != nil {
+		return nil
+	}
+	return hdrs
 }
 
 func (c *LangfuseConnector) lfQueryMetrics(ctx context.Context, query lfMetricsQuery) ([]map[string]any, error) {

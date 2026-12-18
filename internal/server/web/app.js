@@ -1913,6 +1913,17 @@ function renderTracePicker() {
   dom.tracePickerList.replaceChildren(frag);
 }
 
+function formatETASec(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+}
+
 function renderLoadProgress(prog, startedAtMs) {
   if (!dom.traceLoadProgress) return;
   const elapsedSec = Math.max(0, Math.round(((prog?.elapsed_ms ?? (Date.now() - startedAtMs)) || 0) / 1000));
@@ -1923,6 +1934,9 @@ function renderLoadProgress(prog, startedAtMs) {
   }
   if (dom.traceLoadPct) {
     dom.traceLoadPct.textContent = pct >= 0 ? `${pct}%` : `${elapsedSec}s`;
+  }
+  if (dom.traceLoadCancel) {
+    dom.traceLoadCancel.textContent = prog?.spans_fetched > 0 ? 'Stop & Checkpoint' : 'Cancel';
   }
   if (dom.traceLoadFill) {
     if (pct >= 0) {
@@ -1944,9 +1958,12 @@ function renderLoadProgress(prog, startedAtMs) {
     if (prog?.page_size > 0) {
       parts.push(`Page size: ${prog.page_size}`);
     }
-    parts.push(`Elapsed: ${elapsedSec}s`);
+    parts.push(`Elapsed: ${formatETASec(elapsedSec)}`);
+    if (prog?.eta_seconds > 0) {
+      parts.push(`ETA: ~${formatETASec(prog.eta_seconds)}`);
+    }
     if (elapsedSec >= 5 && !prog?.cache_hit) {
-      parts.push('Upstream backend is taking time — still fetching…');
+      parts.push('Upstream backend is taking time — progress is checkpointed');
     }
     dom.traceLoadMeta.textContent = parts.join(' · ');
   }
@@ -1961,8 +1978,22 @@ function stopLoadProgressPolling() {
   if (dom.traceLoadProgress) dom.traceLoadProgress.classList.add('hidden');
 }
 
-async function loadRemoteTrace(traceId) {
+function showPartialTraceBanner(traceId, spanCount) {
+  if (!dom.statusBanner) return;
+  dom.statusBanner.classList.remove('hidden', 'error');
+  const msg = el('span', '', `Partial trace ${traceId} (${spanCount.toLocaleString()} spans loaded & checkpointed). `);
+  const btn = el('button', 'btn btn-subtle btn-xs', 'Continue Loading');
+  btn.type = 'button';
+  btn.addEventListener('click', () => {
+    openConnectModal();
+    loadRemoteTrace(traceId);
+  });
+  dom.statusBanner.replaceChildren(msg, btn);
+}
+
+async function loadRemoteTrace(traceId, opts = {}) {
   const id = String(traceId || '').trim();
+  const isFast = Boolean(opts.fast);
   if (!id) {
     setConnectError('Enter a trace ID to load.');
     return;
@@ -1977,14 +2008,18 @@ async function loadRemoteTrace(traceId) {
 
   if (dom.traceIdLoadBtn) {
     dom.traceIdLoadBtn.disabled = true;
-    dom.traceIdLoadBtn.textContent = 'Loading…';
+    dom.traceIdLoadBtn.textContent = isFast ? 'Load Trace' : 'Loading…';
+  }
+  if (dom.traceIdFastBtn) {
+    dom.traceIdFastBtn.disabled = true;
+    dom.traceIdFastBtn.textContent = isFast ? 'Scanning…' : 'Fast (~3s)';
   }
   dom.tracePickerList?.querySelectorAll('button').forEach((b) => {
     b.disabled = true;
   });
   if (dom.traceLoadProgress) {
     dom.traceLoadProgress.classList.remove('hidden');
-    renderLoadProgress({ message: `Connecting for trace ${id}…`, percent: -1, elapsed_ms: 0 }, startedAtMs);
+    renderLoadProgress({ message: isFast ? `Running fast triage for ${id}…` : `Connecting for trace ${id}…`, percent: -1, elapsed_ms: 0 }, startedAtMs);
   }
 
   let pollInFlight = false;
@@ -2009,9 +2044,16 @@ async function loadRemoteTrace(traceId) {
     const summary = await apiFetch('/api/traces/load', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trace_id: id }),
+      body: JSON.stringify({ trace_id: id, fast: isFast }),
       signal: ctrl.signal,
     });
+    stopLoadProgressPolling();
+    if (isFast && summary.approximate) {
+      const errIds = (summary.anomalies || []).filter((a) => a.span_id).map((a) => `${a.kind}:${a.span_id}`).slice(0, 3);
+      const detail = errIds.length > 0 ? ` · bookmarks: ${errIds.join(', ')}` : '';
+      showBanner(`Fast triage ${id}: ${(summary.span_count || 0).toLocaleString()} spans · ${summary.error_count || 0} errors · ${formatUSD(summary.cost_usd || 0)}${detail}`);
+      return;
+    }
     state.activeEpisodeId = null;
     state.flameMode = 'time';
     state.flameModeUserSet = false;
@@ -2020,15 +2062,18 @@ async function loadRemoteTrace(traceId) {
     state.flowLoadedKey = null;
     state.connection.has_trace = (summary.span_count || 0) > 0;
     state.connection.trace_id = id;
-    stopLoadProgressPolling();
     closeConnectModal();
     closeInspector();
     await loadAll();
-    showBanner(`Loaded trace ${id} (${summary.span_count || 0} spans)`);
+    if (summary.partial) {
+      showPartialTraceBanner(id, summary.span_count || 0);
+    } else {
+      showBanner(`Loaded trace ${id} (${summary.span_count || 0} spans)`);
+    }
   } catch (err) {
     stopLoadProgressPolling();
     if (err && err.name === 'AbortError') {
-      showBanner(`Canceled loading trace ${id}`);
+      showBanner(`Stopped loading trace ${id} — fetched pages remain checkpointed on disk.`);
     } else {
       setConnectError(`Failed to load trace ${id}: ${err.message}`);
     }
@@ -2037,6 +2082,10 @@ async function loadRemoteTrace(traceId) {
     if (dom.traceIdLoadBtn) {
       dom.traceIdLoadBtn.disabled = false;
       dom.traceIdLoadBtn.textContent = 'Load Trace';
+    }
+    if (dom.traceIdFastBtn) {
+      dom.traceIdFastBtn.disabled = false;
+      dom.traceIdFastBtn.textContent = 'Fast (~3s)';
     }
     dom.tracePickerList?.querySelectorAll('button').forEach((b) => {
       b.disabled = false;
@@ -2189,6 +2238,9 @@ function bindEvents() {
   if (dom.traceIdLoadBtn) {
     dom.traceIdLoadBtn.addEventListener('click', () => loadRemoteTrace(dom.traceIdInput?.value));
   }
+  if (dom.traceIdFastBtn) {
+    dom.traceIdFastBtn.addEventListener('click', () => loadRemoteTrace(dom.traceIdInput?.value, { fast: true }));
+  }
   if (dom.traceLoadCancel) {
     dom.traceLoadCancel.addEventListener('click', () => {
       if (state.loadAbortCtrl) state.loadAbortCtrl.abort();
@@ -2294,6 +2346,7 @@ function cacheDom() {
   dom.tracePickerSection = $('trace-picker-section');
   dom.traceIdInput = $('trace-id-input');
   dom.traceIdLoadBtn = $('trace-id-load-btn');
+  dom.traceIdFastBtn = $('trace-id-fast-btn');
   dom.traceLoadProgress = $('trace-load-progress');
   dom.traceLoadMessage = $('trace-load-message');
   dom.traceLoadPct = $('trace-load-pct');

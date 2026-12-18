@@ -249,6 +249,7 @@ func assertToolsListResponse(t *testing.T, resp rawRPCResponse) {
 type mockRemoteTriager struct {
 	remoteCalls int
 	fetchCalls  int
+	estimate    ingest.TraceEstimate
 }
 
 func (m *mockRemoteTriager) Name() string { return "langfuse-ch" }
@@ -261,6 +262,9 @@ func (m *mockRemoteTriager) FetchHeaders(context.Context, string) ([]model.SpanH
 }
 func (m *mockRemoteTriager) FetchPayload(context.Context, model.PayloadRef) (ingest.RawPayload, error) {
 	return ingest.RawPayload{}, nil
+}
+func (m *mockRemoteTriager) EstimateFetch(context.Context, string) (ingest.TraceEstimate, error) {
+	return m.estimate, nil
 }
 func (m *mockRemoteTriager) TriageRemote(_ context.Context, traceID string, _ ingest.RemoteTriageOptions) (model.TraceSummary, error) {
 	m.remoteCalls++
@@ -290,5 +294,30 @@ func TestTriageFastUsesRemoteTriager(t *testing.T) {
 	}
 	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "[approximate]") {
 		t.Fatalf("expected [approximate] marker, got %+v", res.Content)
+	}
+}
+
+func TestMCPTriageAutoFastOnLargeV1Trace(t *testing.T) {
+	mock := &mockRemoteTriager{
+		estimate: ingest.TraceEstimate{
+			TotalSpans: 33736,
+			TotalPages: 338,
+			Estimated:  28 * time.Minute,
+			APIMode:    "v1",
+		},
+	}
+	d := NewDispatcher(ServerConfig{
+		Connector:      mock,
+		DefaultTraceID: "tr-huge-v1",
+	})
+	res := d.Call(context.Background(), "triage", json.RawMessage(`{}`))
+	if res.IsError {
+		t.Fatalf("auto-fast triage returned error: %+v", res.Content)
+	}
+	if mock.remoteCalls != 1 || mock.fetchCalls != 0 {
+		t.Fatalf("expected auto-fast remoteCalls=1 fetchCalls=0, got %d / %d", mock.remoteCalls, mock.fetchCalls)
+	}
+	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "auto-fast mode") || !strings.Contains(res.Content[0].Text, "slice(span_id=...)") {
+		t.Fatalf("expected auto-fast guidance note, got %+v", res.Content)
 	}
 }

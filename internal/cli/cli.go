@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	defaultFetchTimeout = 10 * time.Minute
+	defaultFetchTimeout = time.Duration(0)
 	defaultSliceTimeout = 60 * time.Second
 )
 
@@ -577,7 +577,7 @@ func runIngest(args []string, stdout, stderr io.Writer) int {
 }
 
 func runIngestPull(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo ingest pull --backend langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse --trace <id> [--url ...] [--project ...] [--database ...] [--from RFC3339] [--to RFC3339] [--out <file.jsonl>] [--timeout 10m] [--triage] [--fast] [--no-cache] [--refresh] [--json]"
+	const usage = "Usage: seismo ingest pull --backend langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse --trace <id> [--url ...] [--project ...] [--database ...] [--from RFC3339] [--to RFC3339] [--out <file.jsonl>] [--timeout 0] [--triage] [--fast] [--no-cache] [--refresh] [--json]"
 	fs := flag.NewFlagSet("seismo ingest pull", flag.ContinueOnError)
 	backend := fs.String("backend", "", "External backend: langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse")
 	traceID := fs.String("trace", "", "Trace ID to fetch")
@@ -589,7 +589,7 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 	fromRaw := fs.String("from", "", "Window start timestamp (RFC3339)")
 	toRaw := fs.String("to", "", "Window end timestamp (RFC3339)")
 	outPath := fs.String("out", "", "Write pulled headers as JSONL to path")
-	timeout := fs.Duration("timeout", defaultFetchTimeout, "Overall timeout for pulling trace headers")
+	timeout := fs.Duration("timeout", defaultFetchTimeout, "Optional overall timeout for pulling trace headers (0 = per-page timeout only)")
 	doTriage := fs.Bool("triage", false, "Run Zoom 0 triage on pulled trace")
 	fast := fs.Bool("fast", false, "Use server-side push-down Zoom 0 triage when supported")
 	noCache := fs.Bool("no-cache", false, "Bypass local disk header cache")
@@ -599,8 +599,8 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 	if code, ok := parseFlags("ingest pull", usage, fs, args, stdout, stderr); !ok {
 		return code
 	}
-	if *timeout <= 0 {
-		fmt.Fprintf(stderr, "seismo ingest pull: --timeout must be positive\n%s\n", usage)
+	if *timeout < 0 {
+		fmt.Fprintf(stderr, "seismo ingest pull: --timeout must be non-negative\n%s\n", usage)
 		return 2
 	}
 	if strings.TrimSpace(*backend) == "" || strings.TrimSpace(*traceID) == "" {
@@ -632,8 +632,12 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
-	defer cancel()
+	ctx := sigCtx
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
+		defer cancel()
+	}
 
 	if *doTriage && *fast {
 		if rt, ok := rawConn.(ingest.RemoteTriager); ok {
@@ -677,6 +681,19 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 		headers, err = conn.FetchHeaders(ctx, *traceID)
 	}
 	if err != nil {
+		var partial *ingest.PartialFetchError
+		if errors.As(err, &partial) && len(partial.Headers) > 0 {
+			if strings.TrimSpace(*outPath) != "" {
+				if werr := writeHeadersJSONL(*outPath, partial.Headers); werr != nil {
+					fmt.Fprintf(stderr, "seismo ingest pull: %v\n", werr)
+				}
+			}
+			if partial.TotalSpans > 0 {
+				fmt.Fprintf(stderr, "Partial fetch: %d / %d spans checkpointed — re-run to resume.\n", len(partial.Headers), partial.TotalSpans)
+			} else {
+				fmt.Fprintf(stderr, "Partial fetch: %d spans checkpointed — re-run to resume.\n", len(partial.Headers))
+			}
+		}
 		fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)
 		return 1
 	}
@@ -983,7 +1000,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runUI(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo ui [--file <path> | --backend <name> [--trace <id>]] [--url <url>] [--addr 127.0.0.1:8787] [--open] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m] [--timeout 10m] [--no-cache] [--refresh]"
+	const usage = "Usage: seismo ui [--file <path> | --backend <name> [--trace <id>]] [--url <url>] [--addr 127.0.0.1:8787] [--open] [--auth-token ...] [--behind-proxy] [--allowed-host ...] [--idle-threshold 5m] [--timeout 0] [--no-cache] [--refresh]"
 	fs := flag.NewFlagSet("seismo ui", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local JSONL trace file")
 	backend := fs.String("backend", "", "External backend: langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse")
@@ -999,15 +1016,15 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 	behindProxy := fs.Bool("behind-proxy", false, "Acknowledge reverse-proxy auth for non-loopback binds")
 	allowedHost := fs.String("allowed-host", "", "Additional allowed Host header behind reverse proxy")
 	idleThreshold := fs.Duration("idle-threshold", profiler.DefaultConfig().IdleGapThreshold, "Idle gap threshold for episode folding")
-	timeout := fs.Duration("timeout", defaultFetchTimeout, "Overall timeout for initial trace header fetch")
+	timeout := fs.Duration("timeout", defaultFetchTimeout, "Optional overall timeout for initial trace header fetch (0 = per-page timeout only)")
 	noCache := fs.Bool("no-cache", false, "Disable local disk header cache")
 	refresh := fs.Bool("refresh", false, "Force fresh fetch and update local disk header cache")
 
 	if code, ok := parseFlags("ui", usage, fs, args, stdout, stderr); !ok {
 		return code
 	}
-	if *timeout <= 0 {
-		fmt.Fprintf(stderr, "seismo ui: --timeout must be positive\n%s\n", usage)
+	if *timeout < 0 {
+		fmt.Fprintf(stderr, "seismo ui: --timeout must be non-negative\n%s\n", usage)
 		return 2
 	}
 
@@ -1049,8 +1066,12 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if tid := strings.TrimSpace(*traceID); tid != "" {
-			fetchCtx, cancel := context.WithTimeout(sigCtx, *timeout)
-			defer cancel()
+			fetchCtx := sigCtx
+			if *timeout > 0 {
+				var cancel context.CancelFunc
+				fetchCtx, cancel = context.WithTimeout(sigCtx, *timeout)
+				defer cancel()
+			}
 			headers, herr := conn.FetchHeaders(fetchCtx, tid)
 			if herr != nil {
 				fmt.Fprintf(stderr, "seismo ui: %v\n", herr)
@@ -1184,9 +1205,10 @@ func buildConnector(backend, baseURL, project, experiment, database, table strin
 	case "langfuse":
 		url := firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL"))
 		return ingest.NewLangfuseConnector(ingest.LangfuseConfig{
-			BaseURL:   url,
-			PublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"),
-			SecretKey: os.Getenv("LANGFUSE_SECRET_KEY"),
+			BaseURL:       url,
+			PublicKey:     os.Getenv("LANGFUSE_PUBLIC_KEY"),
+			SecretKey:     os.Getenv("LANGFUSE_SECRET_KEY"),
+			CheckpointDir: ingest.DefaultCheckpointDir(),
 		})
 	case "langsmith":
 		url := firstNonEmpty(baseURL, os.Getenv("LANGSMITH_ENDPOINT"))

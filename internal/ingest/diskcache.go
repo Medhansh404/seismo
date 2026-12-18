@@ -72,9 +72,10 @@ type CachedConnector struct {
 }
 
 var (
-	_ Connector     = (*CachedConnector)(nil)
-	_ RemoteTriager = (*CachedConnector)(nil)
-	_ WindowFetcher = (*CachedConnector)(nil)
+	_ Connector      = (*CachedConnector)(nil)
+	_ RemoteTriager  = (*CachedConnector)(nil)
+	_ WindowFetcher  = (*CachedConnector)(nil)
+	_ TraceEstimator = (*CachedConnector)(nil)
 )
 
 // NewCachedConnector creates a disk-cached decorator around inner.
@@ -132,6 +133,23 @@ func (c *CachedConnector) TriageRemote(ctx context.Context, traceID string, opts
 		return model.TraceSummary{}, fmt.Errorf("ingest: connector %q does not support remote triage", c.inner.Name())
 	}
 	return rt.TriageRemote(ctx, traceID, opts)
+}
+
+// EstimateFetch returns an instant cache estimate on hit or delegates to the inner estimator.
+func (c *CachedConnector) EstimateFetch(ctx context.Context, traceID string) (TraceEstimate, error) {
+	if !c.cfg.BypassRead {
+		key := c.cacheKey(traceID)
+		if headers, hit, err := c.readEntry(key, traceID); err == nil && hit {
+			return TraceEstimate{
+				TotalSpans: len(headers),
+				APIMode:    "cache",
+			}, nil
+		}
+	}
+	if te, ok := c.inner.(TraceEstimator); ok {
+		return te.EstimateFetch(ctx, traceID)
+	}
+	return TraceEstimate{}, nil
 }
 
 // FetchHeadersWindow forwards bounded window fetches or filters cached headers by [from, to].

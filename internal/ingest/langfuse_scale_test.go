@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Medhansh404/seismo/internal/model"
 )
 
 func lfNoSleep(ctx context.Context, _ time.Duration) error {
@@ -558,11 +560,13 @@ func TestLangfuseV1TimeWindowBisectSharding(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	ckptDir := filepath.Join(t.TempDir(), "ckpt")
 	conn, err := NewLangfuseConnector(LangfuseConfig{
-		BaseURL:    srv.URL,
-		PublicKey:  pub,
-		SecretKey:  sec,
-		HTTPClient: srv.Client(),
+		BaseURL:       srv.URL,
+		PublicKey:     pub,
+		SecretKey:     sec,
+		HTTPClient:    srv.Client(),
+		CheckpointDir: ckptDir,
 	})
 	if err != nil {
 		t.Fatalf("NewLangfuseConnector: %v", err)
@@ -570,16 +574,23 @@ func TestLangfuseV1TimeWindowBisectSharding(t *testing.T) {
 
 	headers, err := conn.FetchHeaders(context.Background(), "tr-shard")
 	if err != nil {
-		t.Fatalf("FetchHeaders sharded: %v", err)
+		t.Fatalf("FetchHeaders: %v", err)
 	}
 	if len(headers) != totalSpans {
-		t.Fatalf("expected %d unique sharded spans, got %d", totalSpans, len(headers))
+		t.Fatalf("expected %d unique spans, got %d", totalSpans, len(headers))
 	}
-	if windowedRequests.Load() == 0 {
-		t.Fatal("expected fromStartTime/toStartTime sharded requests")
+	if windowedRequests.Load() != 0 {
+		t.Fatalf("expected 0 eager sharded window probes, got %d", windowedRequests.Load())
 	}
-	if maxPageRequested.Load() > 20 {
-		t.Fatalf("expected sharding to avoid deep OFFSET (>20 pages), got max page %d", maxPageRequested.Load())
+	if maxPageRequested.Load() < 24 {
+		t.Fatalf("expected direct pagination up to page 24, got max page %d", maxPageRequested.Load())
+	}
+	entries, err := os.ReadDir(ckptDir)
+	if err != nil {
+		t.Fatalf("ReadDir checkpoint dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected checkpoint cleanup on completion, found %d files", len(entries))
 	}
 }
 
@@ -592,8 +603,8 @@ func TestLangfuseTriageRemoteV2AndV1Fallback(t *testing.T) {
 		expectedV2Hits int32
 		expectedV1Hits int32
 	}{
-		{name: "v2_metrics", v2Unsupported: false, expectedV2Hits: 2, expectedV1Hits: 0},
-		{name: "v1_metrics_fallback", v2Unsupported: true, expectedV2Hits: 1, expectedV1Hits: 2},
+		{name: "v2_metrics", v2Unsupported: false, expectedV2Hits: 3, expectedV1Hits: 0},
+		{name: "v1_metrics_fallback", v2Unsupported: true, expectedV2Hits: 1, expectedV1Hits: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var v2Hits, v1Hits atomic.Int32
@@ -725,5 +736,237 @@ func TestLangfuseProgressCallback(t *testing.T) {
 	}
 	if events[len(events)-1].TotalPages != 2 || events[len(events)-1].Percent < 50 {
 		t.Fatalf("unexpected final progress event: %+v", events[len(events)-1])
+	}
+}
+
+func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
+	pub, sec := lfTestKeys()
+	ckptDir := filepath.Join(t.TempDir(), "ckpt")
+	var failPage4 atomic.Bool
+	failPage4.Store(true)
+
+	var mu sync.Mutex
+	requestedPages := make([]int, 0)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/api/public/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		mu.Lock()
+		requestedPages = append(requestedPages, page)
+		mu.Unlock()
+		if page == 4 && failPage4.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("hard error page 4"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"id":        fmt.Sprintf("v1-p%d", page),
+				"traceId":   "tr-v1-ckpt",
+				"type":      "SPAN",
+				"name":      fmt.Sprintf("step-%d", page),
+				"startTime": fmt.Sprintf("2026-03-10T10:00:0%dZ", page),
+				"endTime":   fmt.Sprintf("2026-03-10T10:00:1%dZ", page),
+			}},
+			"meta": map[string]any{"page": page, "limit": 100, "totalItems": 5, "totalPages": 5},
+		})
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:       srv.URL,
+		PublicKey:     pub,
+		SecretKey:     sec,
+		HTTPClient:    srv.Client(),
+		CheckpointDir: ckptDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	_, err = conn.FetchHeaders(context.Background(), "tr-v1-ckpt")
+	if err == nil {
+		t.Fatal("expected partial fetch error when page 4 fails")
+	}
+	var partial *PartialFetchError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected *PartialFetchError, got %T (%v)", err, err)
+	}
+	if len(partial.Headers) == 0 || partial.Fetched != len(partial.Headers) || partial.TotalSpans != 5 {
+		t.Fatalf("expected preserved partial headers and TotalSpans=5, got fetched=%d len=%d total=%d", partial.Fetched, len(partial.Headers), partial.TotalSpans)
+	}
+
+	failPage4.Store(false)
+	mu.Lock()
+	requestedPages = nil
+	mu.Unlock()
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-v1-ckpt")
+	if err != nil {
+		t.Fatalf("resume FetchHeaders: %v", err)
+	}
+	if len(headers) != 5 {
+		t.Fatalf("expected 5 resumed headers, got %d", len(headers))
+	}
+	mu.Lock()
+	for _, p := range requestedPages {
+		if p == 1 {
+			t.Fatalf("resume should not re-fetch already checkpointed page 1, got %v", requestedPages)
+		}
+	}
+	mu.Unlock()
+
+	rem, err := os.ReadDir(ckptDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(rem) != 0 {
+		t.Fatalf("expected checkpoint files removed on completion, found %d", len(rem))
+	}
+}
+
+func TestLangfuseAIMDV1WorkerRegrowth(t *testing.T) {
+	a := newLFAIMD()
+	if got := a.v1Concurrency(); got != lfMaxConcurrentPages {
+		t.Fatalf("initial v1Concurrency=%d want %d", got, lfMaxConcurrentPages)
+	}
+	a.onShrinkV1()
+	if got := a.v1Concurrency(); got != 1 {
+		t.Fatalf("after shrink v1Concurrency=%d want 1", got)
+	}
+	for step := 2; step <= lfMaxConcurrentPages; step++ {
+		for i := 0; i < lfAIMDGrowAfterSuccesses; i++ {
+			a.onSuccessV1()
+		}
+		if got := a.v1Concurrency(); got != step {
+			t.Fatalf("after regrowth step %d: v1Concurrency=%d want %d", step, got, step)
+		}
+	}
+}
+
+func TestLangfuseTriageRemoteEnrichedSpanIDs(t *testing.T) {
+	pub, sec := lfTestKeys()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/public/v2/metrics" || r.URL.Path == "/api/public/v2/observations":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/public/metrics":
+			var q lfMetricsQuery
+			_ = json.Unmarshal([]byte(r.URL.Query().Get("query")), &q)
+			if len(q.Dimensions) > 0 && q.Dimensions[0].Field == "name" {
+				_, _ = w.Write([]byte(`{"data":[{"name":"heavy_llm","totalTokens_sum":"900000","totalCost_sum":"4.5","count_count":"10"},{"name":"small_tool","totalTokens_sum":"100","totalCost_sum":"0.01","count_count":"5"}]}`))
+				return
+			}
+			for _, f := range q.Filters {
+				if f.Column == "level" && f.Value == "ERROR" {
+					_, _ = w.Write([]byte(`{"data":[{"count_count":"2"}]}`))
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{"data":[{"count_count":"33736","totalCost_sum":"12.5","inputTokens_sum":"1000000","outputTokens_sum":"200000","totalTokens_sum":"1200000","latency_p95":3.2}]}`))
+		case r.URL.Path == "/api/public/observations":
+			if r.URL.Query().Get("level") == "ERROR" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"err-span-1","traceId":"tr-enrich","type":"TOOL","name":"db_query","level":"ERROR","statusMessage":"connection reset","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":1,"totalPages":1,"totalItems":1}}`))
+				return
+			}
+			if r.URL.Query().Get("name") == "heavy_llm" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"hot-span-1","traceId":"tr-enrich","type":"GENERATION","name":"heavy_llm","startTime":"2026-03-10T10:00:03Z","endTime":"2026-03-10T10:00:09Z"}],"meta":{"page":1,"totalPages":1,"totalItems":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[],"meta":{"page":1,"totalPages":1,"totalItems":0}}`))
+		case r.URL.Path == "/api/public/observations/err-span-1":
+			_, _ = w.Write([]byte(`{"id":"err-span-1","traceId":"tr-enrich","name":"db_query","input":{"sql":"SELECT 1"},"output":{"err":"connection reset"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	summary, err := conn.TriageRemote(context.Background(), "tr-enrich", RemoteTriageOptions{})
+	if err != nil {
+		t.Fatalf("TriageRemote: %v", err)
+	}
+	var errSpanID, hotSpanID string
+	for _, a := range summary.Anomalies {
+		if a.Kind == model.AnomalyFirstRootError && a.SpanID != "" {
+			errSpanID = a.SpanID
+		}
+		if a.Kind == model.AnomalyTokenCliff && a.SpanID != "" {
+			hotSpanID = a.SpanID
+		}
+	}
+	if errSpanID != "err-span-1" || hotSpanID != "hot-span-1" {
+		t.Fatalf("expected enriched span IDs err-span-1 and hot-span-1, got anomalies=%+v", summary.Anomalies)
+	}
+
+	raw, err := conn.FetchPayload(context.Background(), model.PayloadRef{TraceID: "tr-enrich", SpanID: errSpanID})
+	if err != nil {
+		t.Fatalf("FetchPayload on bookmarked error span: %v", err)
+	}
+	if !strings.Contains(raw.Output, "connection reset") {
+		t.Fatalf("unexpected payload output: %q", raw.Output)
+	}
+}
+
+func TestLangfuseEstimateFetchV1AndV2(t *testing.T) {
+	pub, sec := lfTestKeys()
+
+	v1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"s1","traceId":"tr-est","type":"SPAN","name":"a","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":1,"totalItems":33736,"totalPages":33736}}`))
+	}))
+	defer v1Srv.Close()
+
+	v1Conn, err := NewLangfuseConnector(LangfuseConfig{BaseURL: v1Srv.URL, PublicKey: pub, SecretKey: sec, HTTPClient: v1Srv.Client()})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector v1: %v", err)
+	}
+	est, err := v1Conn.EstimateFetch(context.Background(), "tr-est")
+	if err != nil {
+		t.Fatalf("EstimateFetch v1: %v", err)
+	}
+	if est.APIMode != "v1" || est.TotalSpans != 33736 || est.TotalPages != 338 || est.Estimated <= time.Minute {
+		t.Fatalf("unexpected v1 estimate: %+v", est)
+	}
+
+	v2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"s1","traceId":"tr-est","type":"SPAN","name":"a","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"cursor":""}}`))
+	}))
+	defer v2Srv.Close()
+
+	v2Conn, err := NewLangfuseConnector(LangfuseConfig{BaseURL: v2Srv.URL, PublicKey: pub, SecretKey: sec, HTTPClient: v2Srv.Client()})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector v2: %v", err)
+	}
+	est2, err := v2Conn.EstimateFetch(context.Background(), "tr-est")
+	if err != nil {
+		t.Fatalf("EstimateFetch v2: %v", err)
+	}
+	if est2.APIMode != "v2" {
+		t.Fatalf("unexpected v2 estimate: %+v", est2)
 	}
 }

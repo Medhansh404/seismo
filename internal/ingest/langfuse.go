@@ -40,22 +40,33 @@ const (
 
 // LangfuseConfig configures the read-only Langfuse REST connector.
 type LangfuseConfig struct {
-	BaseURL      string
-	PublicKey    string
-	SecretKey    string
-	HTTPClient   *http.Client
-	MaxBodyBytes int64
+	BaseURL       string
+	PublicKey     string
+	SecretKey     string
+	HTTPClient    *http.Client
+	MaxBodyBytes  int64
+	CheckpointDir string
 }
 
 // LangfuseConnector fetches traces and observations from Langfuse using HTTP GET only.
 type LangfuseConnector struct {
-	baseURL      string
-	publicKey    string
-	secretKey    string
-	client       *http.Client
-	maxBodyBytes int64
-	apiMode      atomic.Int32
+	baseURL       string
+	publicKey     string
+	secretKey     string
+	client        *http.Client
+	maxBodyBytes  int64
+	checkpointDir string
+	apiMode       atomic.Int32
+	metricsMode   atomic.Int32
+	aimd          *lfAIMD
+	sleepFn       func(context.Context, time.Duration) error
 }
+
+var (
+	_ Connector     = (*LangfuseConnector)(nil)
+	_ WindowFetcher = (*LangfuseConnector)(nil)
+	_ RemoteTriager = (*LangfuseConnector)(nil)
+)
 
 // NewLangfuseConnector validates cfg and returns a read-only Langfuse connector.
 func NewLangfuseConnector(cfg LangfuseConfig) (*LangfuseConnector, error) {
@@ -82,11 +93,14 @@ func NewLangfuseConnector(cfg LangfuseConfig) (*LangfuseConnector, error) {
 		maxBodyBytes = lfDefaultMaxBodyBytes
 	}
 	return &LangfuseConnector{
-		baseURL:      normalized,
-		publicKey:    cfg.PublicKey,
-		secretKey:    cfg.SecretKey,
-		client:       client,
-		maxBodyBytes: maxBodyBytes,
+		baseURL:       normalized,
+		publicKey:     cfg.PublicKey,
+		secretKey:     cfg.SecretKey,
+		client:        client,
+		maxBodyBytes:  maxBodyBytes,
+		checkpointDir: strings.TrimSpace(cfg.CheckpointDir),
+		aimd:          newLFAIMD(),
+		sleepFn:       lfSleepCtx,
 	}, nil
 }
 
@@ -214,10 +228,40 @@ func (c *LangfuseConnector) FetchHeaders(ctx context.Context, traceID string) ([
 	if traceID == "" {
 		return nil, errors.New("trace_id is required")
 	}
+
+	var ckpt *lfCheckpointStore
+	var resume *lfCheckpoint
+	var prefix []model.SpanHeader
+	if c.checkpointDir != "" {
+		var err error
+		ckpt, err = newLFCheckpointStore(c.checkpointDir, c.baseURL, traceID)
+		if err != nil {
+			return nil, err
+		}
+		prefix, resume, err = ckpt.load()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if resume != nil && resume.Mode == "v1" {
+		headers, err := c.fetchHeadersV1WithCheckpoint(ctx, traceID, prefix, resume, ckpt)
+		if err != nil {
+			return nil, err
+		}
+		if ckpt != nil {
+			ckpt.cleanup()
+		}
+		return headers, nil
+	}
+
 	if c.apiMode.Load() != lfAPIModeV1 {
-		headers, err := c.fetchHeadersV2(ctx, traceID)
+		headers, err := c.fetchHeadersV2Bounded(ctx, traceID, time.Time{}, time.Time{}, prefix, resume, ckpt)
 		if err == nil {
 			c.apiMode.Store(lfAPIModeV2)
+			if ckpt != nil {
+				ckpt.cleanup()
+			}
 			return headers, nil
 		}
 		if !lfIsUnsupportedEndpoint(err) {
@@ -225,76 +269,120 @@ func (c *LangfuseConnector) FetchHeaders(ctx context.Context, traceID string) ([
 		}
 		c.apiMode.Store(lfAPIModeV1)
 	}
-	return c.fetchHeadersV1(ctx, traceID)
+
+	headers, err := c.fetchHeadersV1WithCheckpoint(ctx, traceID, prefix, resume, ckpt)
+	if err != nil {
+		return nil, err
+	}
+	if ckpt != nil {
+		ckpt.cleanup()
+	}
+	return headers, nil
 }
 
-func (c *LangfuseConnector) fetchHeadersV2(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID string, from, to time.Time, prefix []model.SpanHeader, resume *lfCheckpoint, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
 	fields := "core,basic,time,usage,model,metadata"
 	retriedWithoutMeta := false
 	cursor := ""
-	var headers []model.SpanHeader
+	headers := prefix
+	if resume != nil && resume.Mode == "v2" {
+		if resume.Cursor != "" {
+			cursor = resume.Cursor
+		}
+		if resume.Fields != "" {
+			fields = resume.Fields
+		}
+	}
 
 	for {
-		q := url.Values{}
-		q.Set("traceId", traceID)
-		q.Set("fields", fields)
-		q.Set("limit", strconv.Itoa(lfV2PageLimit))
-		if cursor != "" {
-			q.Set("cursor", cursor)
-		}
-		pageHeaders, meta, err := c.fetchObservationPage(ctx, "/api/public/v2/observations?"+q.Encode(), traceID)
+		pageHeaders, meta, err := c.fetchV2PageAIMD(ctx, traceID, fields, cursor, from, to)
 		if err != nil {
 			if cursor == "" && len(headers) == 0 && !retriedWithoutMeta && lfIsStatus(err, http.StatusBadRequest) {
 				fields = "core,basic,time,usage,model"
 				retriedWithoutMeta = true
 				continue
 			}
-			return nil, err
+			return nil, lfWrapPartial(len(headers), err)
 		}
 		headers = append(headers, pageHeaders...)
-		if len(pageHeaders) == 0 || meta.Cursor == "" || meta.Cursor == cursor {
+		nextCursor := meta.Cursor
+		if ckpt != nil {
+			state := lfCheckpoint{
+				Mode:     "v2",
+				Cursor:   nextCursor,
+				PageSize: c.aimd.v2Limit(),
+				Count:    len(headers),
+				Fields:   fields,
+			}
+			if err := ckpt.appendPage(pageHeaders, state); err != nil {
+				return nil, lfWrapPartial(len(headers), err)
+			}
+		}
+		if len(pageHeaders) == 0 || nextCursor == "" || nextCursor == cursor {
 			break
 		}
-		cursor = meta.Cursor
+		cursor = nextCursor
+	}
+	if !from.IsZero() || !to.IsZero() || len(prefix) > 0 {
+		headers = lfDedupeHeaders(headers)
 	}
 	return headers, nil
 }
 
-func (c *LangfuseConnector) fetchHeadersV1(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
-	page1, meta, err := c.fetchV1Page(ctx, traceID, 1)
+func (c *LangfuseConnector) fetchHeadersV1WithCheckpoint(ctx context.Context, traceID string, prefix []model.SpanHeader, resume *lfCheckpoint, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
+	if resume != nil && resume.Mode == "v1" && resume.NextPage > 1 {
+		return c.fetchV1Sequential(ctx, traceID, prefix, resume.NextPage, resume.TotalPages, resume.PageSize, time.Time{}, time.Time{}, ckpt)
+	}
+
+	page1, meta, usedLimit, err := c.fetchV1PageAIMD(ctx, traceID, 1, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, err
+	}
+	if meta.TotalItems > lfV1ShardThreshold {
+		sharded, ok, err := c.fetchHeadersV1Sharded(ctx, traceID, page1, meta.TotalItems, ckpt)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return sharded, nil
+		}
+	}
+	if ckpt != nil {
+		state := lfCheckpoint{
+			Mode:       "v1",
+			NextPage:   2,
+			TotalPages: meta.TotalPages,
+			PageSize:   usedLimit,
+			Count:      len(page1),
+		}
+		if err := ckpt.appendPage(page1, state); err != nil {
+			return nil, lfWrapPartial(len(page1), err)
+		}
 	}
 	if len(page1) == 0 || meta.TotalPages == 1 {
 		return page1, nil
 	}
+	if ckpt != nil || c.aimd.v1Concurrency() <= 1 {
+		return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, usedLimit, time.Time{}, time.Time{}, ckpt)
+	}
 	if meta.TotalPages > 1 {
-		return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages)
+		return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, usedLimit, time.Time{}, time.Time{})
 	}
-
-	headers := page1
-	if len(page1) < lfPageLimit {
-		return headers, nil
+	if len(page1) < usedLimit {
+		return page1, nil
 	}
-	for page := 2; ; page++ {
-		pageHeaders, _, err := c.fetchV1Page(ctx, traceID, page)
-		if err != nil {
-			return nil, err
-		}
-		headers = append(headers, pageHeaders...)
-		if len(pageHeaders) < lfPageLimit {
-			break
-		}
-	}
-	return headers, nil
+	return c.fetchV1Sequential(ctx, traceID, page1, 2, 0, usedLimit, time.Time{}, time.Time{}, nil)
 }
 
-func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID string, page1 []model.SpanHeader, totalPages int) ([]model.SpanHeader, error) {
+func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID string, page1 []model.SpanHeader, totalPages, pageLimit int, from, to time.Time) ([]model.SpanHeader, error) {
 	pageResults := make([][]model.SpanHeader, totalPages)
 	pageResults[0] = page1
 
 	remaining := totalPages - 1
-	workers := lfMaxConcurrentPages
+	workers := c.aimd.v1Concurrency()
+	if workers < 1 {
+		workers = 1
+	}
 	if remaining < workers {
 		workers = remaining
 	}
@@ -319,7 +407,7 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 				if childCtx.Err() != nil {
 					return
 				}
-				hdrs, _, err := c.fetchV1Page(childCtx, traceID, p)
+				hdrs, _, _, err := c.fetchV1PageAIMD(childCtx, traceID, p, from, to)
 				if err != nil {
 					errOnce.Do(func() {
 						firstErr = err
@@ -333,7 +421,11 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, firstErr
+		fetched := 0
+		for _, pr := range pageResults {
+			fetched += len(pr)
+		}
+		return nil, lfWrapPartial(fetched, firstErr)
 	}
 
 	totalHeaders := 0
@@ -344,14 +436,23 @@ func (c *LangfuseConnector) fetchV1RemainingPages(ctx context.Context, traceID s
 	for _, pr := range pageResults {
 		headers = append(headers, pr...)
 	}
+	if pageLimit != c.aimd.v1Limit() || !from.IsZero() || !to.IsZero() {
+		headers = lfDedupeHeaders(headers)
+	}
 	return headers, nil
 }
 
-func (c *LangfuseConnector) fetchV1Page(ctx context.Context, traceID string, page int) ([]model.SpanHeader, lfPageMeta, error) {
+func (c *LangfuseConnector) fetchV1Page(ctx context.Context, traceID string, page, limit int, from, to time.Time) ([]model.SpanHeader, lfPageMeta, error) {
 	q := url.Values{}
 	q.Set("traceId", traceID)
 	q.Set("page", strconv.Itoa(page))
-	q.Set("limit", strconv.Itoa(lfPageLimit))
+	q.Set("limit", strconv.Itoa(limit))
+	if !from.IsZero() {
+		q.Set("fromStartTime", from.UTC().Format(time.RFC3339Nano))
+	}
+	if !to.IsZero() {
+		q.Set("toStartTime", to.UTC().Format(time.RFC3339Nano))
+	}
 	return c.fetchObservationPage(ctx, "/api/public/observations?"+q.Encode(), traceID)
 }
 

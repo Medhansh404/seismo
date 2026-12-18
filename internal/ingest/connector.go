@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -65,6 +66,35 @@ type Connector interface {
 	ListTraces(ctx context.Context, opts ListOptions) ([]TraceMeta, error)
 	FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error)
 	FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error)
+}
+
+// RemoteTriageOptions configures server-side Zoom 0 push-down aggregation.
+type RemoteTriageOptions struct {
+	IdleGapThreshold time.Duration
+}
+
+// RemoteTriager computes Zoom 0 triage server-side without downloading every span.
+type RemoteTriager interface {
+	TriageRemote(ctx context.Context, traceID string, opts RemoteTriageOptions) (model.TraceSummary, error)
+}
+
+// WindowFetcher pulls span headers strictly within a bounded [from, to] time window.
+type WindowFetcher interface {
+	FetchHeadersWindow(ctx context.Context, traceID string, from, to time.Time) ([]model.SpanHeader, error)
+}
+
+// PartialFetchError wraps a failure that occurred after fetching a prefix of spans.
+type PartialFetchError struct {
+	Fetched int
+	Cause   error
+}
+
+func (e *PartialFetchError) Error() string {
+	return fmt.Sprintf("partial fetch (%d spans fetched): %v", e.Fetched, e.Cause)
+}
+
+func (e *PartialFetchError) Unwrap() error {
+	return e.Cause
 }
 
 // IsLoopbackAddr reports whether addr binds strictly to a loopback host.

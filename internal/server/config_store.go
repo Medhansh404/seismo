@@ -49,6 +49,15 @@ type SavedClickHouseConfig struct {
 	Password string `json:"password,omitempty"`
 }
 
+// SavedLangfuseCHConfig holds opt-in local credentials for direct Langfuse v3 ClickHouse access.
+type SavedLangfuseCHConfig struct {
+	BaseURL   string `json:"base_url"`
+	Database  string `json:"database,omitempty"`
+	ProjectID string `json:"project_id"`
+	User      string `json:"user,omitempty"`
+	Password  string `json:"password,omitempty"`
+}
+
 // SavedConnections stores opt-in 0600 backend configurations on the local machine.
 type SavedConnections struct {
 	ActiveBackend string                 `json:"active_backend,omitempty"`
@@ -57,6 +66,7 @@ type SavedConnections struct {
 	MLflow        *SavedMLflowConfig     `json:"mlflow,omitempty"`
 	Tempo         *SavedTempoConfig      `json:"tempo,omitempty"`
 	ClickHouse    *SavedClickHouseConfig `json:"clickhouse,omitempty"`
+	LangfuseCH    *SavedLangfuseCHConfig `json:"langfuse_ch,omitempty"`
 }
 
 // SavedBackendSummary exposes non-secret metadata for a saved backend to the UI.
@@ -65,6 +75,7 @@ type SavedBackendSummary struct {
 	BaseURL      string `json:"base_url"`
 	AccountHint  string `json:"account_hint,omitempty"`
 	Project      string `json:"project,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
 	ExperimentID string `json:"experiment_id,omitempty"`
 	Database     string `json:"database,omitempty"`
 	Table        string `json:"table,omitempty"`
@@ -205,12 +216,15 @@ func DeleteSavedBackend(configDir, backend string) error {
 		sc.Tempo = nil
 	case "clickhouse":
 		sc.ClickHouse = nil
+	case "langfuse-ch":
+		sc.LangfuseCH = nil
 	case "", "all":
 		sc.Langfuse = nil
 		sc.LangSmith = nil
 		sc.MLflow = nil
 		sc.Tempo = nil
 		sc.ClickHouse = nil
+		sc.LangfuseCH = nil
 		sc.ActiveBackend = ""
 	default:
 		return fmt.Errorf("unsupported backend %q", backend)
@@ -238,7 +252,7 @@ func DeleteSavedBackend(configDir, backend string) error {
 }
 
 func (sc *SavedConnections) isEmpty() bool {
-	return sc == nil || (sc.Langfuse == nil && sc.LangSmith == nil && sc.MLflow == nil && sc.Tempo == nil && sc.ClickHouse == nil)
+	return sc == nil || (sc.Langfuse == nil && sc.LangSmith == nil && sc.MLflow == nil && sc.Tempo == nil && sc.ClickHouse == nil && sc.LangfuseCH == nil)
 }
 
 func (sc *SavedConnections) firstSavedBackend() string {
@@ -256,6 +270,8 @@ func (sc *SavedConnections) firstSavedBackend() string {
 		return "tempo"
 	case sc.ClickHouse != nil:
 		return "clickhouse"
+	case sc.LangfuseCH != nil:
+		return "langfuse-ch"
 	default:
 		return ""
 	}
@@ -266,7 +282,7 @@ func (sc *SavedConnections) Summaries() []SavedBackendSummary {
 	if sc == nil {
 		return []SavedBackendSummary{}
 	}
-	out := make([]SavedBackendSummary, 0, 5)
+	out := make([]SavedBackendSummary, 0, 6)
 	if sc.Langfuse != nil {
 		out = append(out, SavedBackendSummary{
 			Backend:     "langfuse",
@@ -309,6 +325,20 @@ func (sc *SavedConnections) Summaries() []SavedBackendSummary {
 			Database:    firstNonEmpty(sc.ClickHouse.Database, "default"),
 			Table:       firstNonEmpty(sc.ClickHouse.Table, "otel_traces"),
 			User:        sc.ClickHouse.User,
+		})
+	}
+	if sc.LangfuseCH != nil {
+		hint := strings.TrimSpace(sc.LangfuseCH.User)
+		if hint == "" {
+			hint = MaskKeyHint(sc.LangfuseCH.Password)
+		}
+		out = append(out, SavedBackendSummary{
+			Backend:     "langfuse-ch",
+			BaseURL:     sc.LangfuseCH.BaseURL,
+			AccountHint: hint,
+			Database:    firstNonEmpty(sc.LangfuseCH.Database, "default"),
+			ProjectID:   sc.LangfuseCH.ProjectID,
+			User:        sc.LangfuseCH.User,
 		})
 	}
 	return out
@@ -384,6 +414,22 @@ func BuildConnectorFromSaved(sc *SavedConnections, backend string) (ingest.Conne
 			hint = MaskKeyHint(sc.ClickHouse.Password)
 		}
 		return conn, sc.ClickHouse.BaseURL, hint, err
+	case "langfuse-ch":
+		if sc.LangfuseCH == nil {
+			return nil, "", "", errors.New("no saved langfuse-ch connection")
+		}
+		conn, err := ingest.NewLangfuseCHConnector(ingest.LangfuseCHConfig{
+			BaseURL:   sc.LangfuseCH.BaseURL,
+			Database:  sc.LangfuseCH.Database,
+			ProjectID: sc.LangfuseCH.ProjectID,
+			User:      sc.LangfuseCH.User,
+			Password:  sc.LangfuseCH.Password,
+		})
+		hint := strings.TrimSpace(sc.LangfuseCH.User)
+		if hint == "" {
+			hint = MaskKeyHint(sc.LangfuseCH.Password)
+		}
+		return conn, sc.LangfuseCH.BaseURL, hint, err
 	default:
 		return nil, "", "", errors.New("no saved backend configured")
 	}

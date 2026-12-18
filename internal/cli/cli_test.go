@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -916,5 +917,105 @@ func TestNonPositiveTimeoutReturnsExit2(t *testing.T) {
 		if !strings.Contains(stderr.String(), "--timeout") {
 			t.Errorf("args=%v stderr %q missing --timeout message", args, stderr.String())
 		}
+	}
+}
+
+func TestCacheCommandLsAndClear(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmpHome, "cache"))
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"cache", "ls"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cache ls exit=%d want 0 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Cache is empty.") {
+		t.Fatalf("unexpected empty cache output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"cache", "ls", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cache ls --json exit=%d want 0 (stderr=%q)", code, stderr.String())
+	}
+	var entries []ingest.CacheEntryInfo
+	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil {
+		t.Fatalf("decode cache ls json: %v (raw=%q)", err, stdout.String())
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 entries, got %d", len(entries))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"cache", "clear", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cache clear --json exit=%d want 0 (stderr=%q)", code, stderr.String())
+	}
+	var cleared struct {
+		Removed int `json:"removed"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &cleared); err != nil {
+		t.Fatalf("decode cache clear json: %v (raw=%q)", err, stdout.String())
+	}
+	if cleared.Removed != 0 {
+		t.Fatalf("removed=%d want 0", cleared.Removed)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"cache", "unknown"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("cache unknown exit=%d want 2", code)
+	}
+}
+
+func TestIngestPullWindowValidation(t *testing.T) {
+	cases := [][]string{
+		{"ingest", "pull", "--backend", "tempo", "--trace", "tr-1", "--from", "not-a-time"},
+		{"ingest", "pull", "--backend", "tempo", "--trace", "tr-1", "--to", "not-a-time"},
+		{"ingest", "pull", "--backend", "tempo", "--trace", "tr-1", "--from", "2026-03-10T12:00:00Z", "--to", "2026-03-10T11:00:00Z"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("args=%v exit=%d want 2 (stderr=%q)", args, code, stderr.String())
+		}
+	}
+}
+
+func TestIngestPullFastTriageLangfuseCH(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawSQL, _ := io.ReadAll(r.Body)
+		sql := string(rawSQL)
+		if strings.HasPrefix(sql, "DESCRIBE TABLE") {
+			_, _ = io.WriteString(w, strings.Join([]string{
+				`{"name":"id","type":"String"}`,
+				`{"name":"trace_id","type":"String"}`,
+				`{"name":"project_id","type":"String"}`,
+				`{"name":"type","type":"LowCardinality(String)"}`,
+				`{"name":"start_time","type":"DateTime64(3)"}`,
+			}, "\n")+"\n")
+			return
+		}
+		_, _ = io.WriteString(w, `{"span_count":"12000","min_start":"2026-03-05 12:00:00.000","max_end":"2026-03-05 12:02:00.000","total_cost":"1.50","input_tokens":"100000","output_tokens":"25000","error_count":"2","p95_ms":420.0}`+"\n")
+	}))
+	defer mock.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"ingest", "pull",
+		"--backend", "langfuse-ch",
+		"--url", mock.URL,
+		"--project", "proj-fast-1",
+		"--trace", "tr-fast-1",
+		"--triage", "--fast", "--no-cache",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit=%d want 0 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[approximate]") {
+		t.Fatalf("expected [approximate] note in fast triage output, got %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "tr-fast-1") {
+		t.Fatalf("expected trace id in fast triage output, got %q", stdout.String())
 	}
 }

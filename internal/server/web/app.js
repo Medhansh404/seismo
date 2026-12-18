@@ -1658,6 +1658,7 @@ async function uploadTraceFile(file) {
 
 const BACKEND_DEFAULTS = {
   langfuse: { label: 'Langfuse', url: 'https://cloud.langfuse.com', placeholder: 'https://cloud.langfuse.com' },
+  'langfuse-ch': { label: 'Langfuse CH', url: '', placeholder: 'http://127.0.0.1:8123' },
   langsmith: { label: 'LangSmith', url: 'https://api.smith.langchain.com', placeholder: 'https://api.smith.langchain.com' },
   mlflow: { label: 'MLflow', url: '', placeholder: 'http://127.0.0.1:5000' },
   tempo: { label: 'Tempo', url: '', placeholder: 'http://127.0.0.1:3200' },
@@ -1781,10 +1782,11 @@ function renderConnectForm() {
     dom.connUrl.value = saved?.base_url || (state.connection.backend === b && state.connection.base_url) || defaults.url || '';
   }
   if (dom.connProject && b === 'langsmith') dom.connProject.value = saved?.project || '';
+  if (dom.connProjectId && b === 'langfuse-ch') dom.connProjectId.value = saved?.project_id || '';
   if (dom.connExperiment && b === 'mlflow') dom.connExperiment.value = saved?.experiment_id || '';
-  if (dom.connDatabase && b === 'clickhouse') dom.connDatabase.value = saved?.database || 'default';
+  if (dom.connDatabase && (b === 'clickhouse' || b === 'langfuse-ch')) dom.connDatabase.value = saved?.database || 'default';
   if (dom.connTable && b === 'clickhouse') dom.connTable.value = saved?.table || 'otel_traces';
-  if (dom.connUser && b === 'clickhouse') dom.connUser.value = saved?.user || '';
+  if (dom.connUser && (b === 'clickhouse' || b === 'langfuse-ch')) dom.connUser.value = saved?.user || '';
 
   updateConnectSavedHint();
 }
@@ -1828,6 +1830,11 @@ async function submitConnect(e) {
   } else if (b === 'clickhouse') {
     payload.database = (dom.connDatabase?.value || '').trim();
     payload.table = (dom.connTable?.value || '').trim();
+    payload.user = (dom.connUser?.value || '').trim();
+    payload.password = ($('conn-password')?.value || '').trim();
+  } else if (b === 'langfuse-ch') {
+    payload.project_id = (dom.connProjectId?.value || '').trim();
+    payload.database = (dom.connDatabase?.value || '').trim();
     payload.user = (dom.connUser?.value || '').trim();
     payload.password = ($('conn-password')?.value || '').trim();
   }
@@ -2181,6 +2188,7 @@ function cacheDom() {
   dom.connectForm = $('connect-form');
   dom.connUrl = $('conn-url');
   dom.connProject = $('conn-project');
+  dom.connProjectId = $('conn-project-id');
   dom.connExperiment = $('conn-experiment');
   dom.connDatabase = $('conn-database');
   dom.connTable = $('conn-table');

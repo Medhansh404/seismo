@@ -33,6 +33,7 @@ type connectRequest struct {
 	APIKey       string `json:"api_key"`
 	Token        string `json:"token"`
 	Project      string `json:"project"`
+	ProjectID    string `json:"project_id"`
 	ExperimentID string `json:"experiment_id"`
 	Database     string `json:"database"`
 	Table        string `json:"table"`
@@ -145,6 +146,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if saveErr != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save credentials: %s", sanitizeUpstreamError(saveErr)))
 			return
+		}
+	}
+
+	if !s.isSharedMode() {
+		if cached, cerr := ingest.NewCachedConnector(conn, ingest.DiskCacheConfig{
+			BaseURL:    baseURL,
+			AccountKey: hint,
+		}); cerr == nil {
+			conn = cached
 		}
 	}
 
@@ -486,8 +496,38 @@ func buildConnectorFromRequest(backend string, req connectRequest, saved *SavedC
 		}
 		return conn, base, hint, "", err
 
+	case "langfuse-ch":
+		var sv SavedLangfuseCHConfig
+		if saved != nil && saved.LangfuseCH != nil {
+			sv = *saved.LangfuseCH
+		}
+		base, reuse, err := resolveBaseURLAndReuse(req.BaseURL, sv.BaseURL, "")
+		if err != nil {
+			return nil, "", "", "", err
+		}
+		if !reuse {
+			sv = SavedLangfuseCHConfig{}
+		}
+		db := firstNonEmpty(req.Database, sv.Database, "default")
+		projectID := firstNonEmpty(req.ProjectID, sv.ProjectID)
+		user := firstNonEmpty(req.User, sv.User)
+		pass := firstNonEmpty(req.Password, sv.Password)
+		conn, err := ingest.NewLangfuseCHConnector(ingest.LangfuseCHConfig{
+			BaseURL:    base,
+			Database:   db,
+			ProjectID:  projectID,
+			User:       user,
+			Password:   pass,
+			HTTPClient: httpClient,
+		})
+		hint := user
+		if hint == "" {
+			hint = MaskKeyHint(pass)
+		}
+		return conn, base, hint, "", err
+
 	default:
-		return nil, "", "", "", fmt.Errorf("unsupported backend %q (expected langfuse|langsmith|mlflow|tempo|clickhouse)", backend)
+		return nil, "", "", "", fmt.Errorf("unsupported backend %q (expected langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse)", backend)
 	}
 }
 
@@ -544,6 +584,18 @@ func applySavedEntry(saved *SavedConnections, backend string, req connectRequest
 			Table:    firstNonEmpty(req.Table, prev.Table, "otel_traces"),
 			User:     firstNonEmpty(req.User, prev.User),
 			Password: firstNonEmpty(req.Password, prev.Password),
+		}
+	case "langfuse-ch":
+		var prev SavedLangfuseCHConfig
+		if saved.LangfuseCH != nil && canReuseSavedForBase(req.BaseURL, saved.LangfuseCH.BaseURL, baseURL, "") {
+			prev = *saved.LangfuseCH
+		}
+		saved.LangfuseCH = &SavedLangfuseCHConfig{
+			BaseURL:   baseURL,
+			Database:  firstNonEmpty(req.Database, prev.Database, "default"),
+			ProjectID: firstNonEmpty(req.ProjectID, prev.ProjectID),
+			User:      firstNonEmpty(req.User, prev.User),
+			Password:  firstNonEmpty(req.Password, prev.Password),
 		}
 	}
 }

@@ -8,7 +8,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Medhansh404/seismo/internal/ingest"
+	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/version"
 )
 
@@ -240,5 +243,52 @@ func assertToolsListResponse(t *testing.T, resp rawRPCResponse) {
 	}
 	if len(listRes.Tools) != 10 {
 		t.Fatalf("expected 10 tools, got %d", len(listRes.Tools))
+	}
+}
+
+type mockRemoteTriager struct {
+	remoteCalls int
+	fetchCalls  int
+}
+
+func (m *mockRemoteTriager) Name() string { return "langfuse-ch" }
+func (m *mockRemoteTriager) ListTraces(context.Context, ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return nil, nil
+}
+func (m *mockRemoteTriager) FetchHeaders(context.Context, string) ([]model.SpanHeader, error) {
+	m.fetchCalls++
+	return nil, nil
+}
+func (m *mockRemoteTriager) FetchPayload(context.Context, model.PayloadRef) (ingest.RawPayload, error) {
+	return ingest.RawPayload{}, nil
+}
+func (m *mockRemoteTriager) TriageRemote(_ context.Context, traceID string, _ ingest.RemoteTriageOptions) (model.TraceSummary, error) {
+	m.remoteCalls++
+	return model.TraceSummary{
+		TraceID:        traceID,
+		SpanCount:      50000,
+		ErrorCount:     3,
+		WallDuration:   2 * time.Minute,
+		ActiveDuration: 2 * time.Minute,
+		CostUSD:        2.5,
+		Approximate:    true,
+	}, nil
+}
+
+func TestTriageFastUsesRemoteTriager(t *testing.T) {
+	mock := &mockRemoteTriager{}
+	d := NewDispatcher(ServerConfig{
+		Connector:      mock,
+		DefaultTraceID: "tr-remote-1",
+	})
+	res := d.Call(context.Background(), "triage", json.RawMessage(`{"fast":true}`))
+	if res.IsError {
+		t.Fatalf("fast triage returned error: %+v", res.Content)
+	}
+	if mock.remoteCalls != 1 || mock.fetchCalls != 0 {
+		t.Fatalf("remoteCalls=%d fetchCalls=%d, want 1 and 0", mock.remoteCalls, mock.fetchCalls)
+	}
+	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "[approximate]") {
+		t.Fatalf("expected [approximate] marker, got %+v", res.Content)
 	}
 }

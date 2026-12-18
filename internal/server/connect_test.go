@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -674,5 +675,117 @@ func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 	}
 	if got := pageHits.Load(); got != 3 {
 		t.Fatalf("observation page requests = %d, want 3", got)
+	}
+}
+
+func TestConnectLangfuseCHAndSecurityNonLeakage(t *testing.T) {
+	chUser := synthCred("chuser", "11")
+	chPass := synthCred("chpass", "9988")
+
+	makeMock := func(wantUser, wantPass string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != wantUser || p != wantPass {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			rawSQL, _ := io.ReadAll(r.Body)
+			sql := string(rawSQL)
+			if strings.HasPrefix(sql, "DESCRIBE TABLE") {
+				_, _ = io.WriteString(w, strings.Join([]string{
+					`{"name":"id","type":"String"}`,
+					`{"name":"trace_id","type":"String"}`,
+					`{"name":"project_id","type":"String"}`,
+					`{"name":"type","type":"LowCardinality(String)"}`,
+					`{"name":"start_time","type":"DateTime64(3)"}`,
+				}, "\n")+"\n")
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"tr-ch-1","name":"ch-agent","timestamp":"2026-03-10 10:00:00.000","event_ts":"2026-03-10 10:00:01.000","is_deleted":0}`+"\n")
+		}))
+	}
+
+	mockA := makeMock(chUser, chPass)
+	defer mockA.Close()
+	mockB := makeMock(chUser, chPass)
+	defer mockB.Close()
+
+	cfgDir := filepath.Join(t.TempDir(), "seismo")
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787"+path, bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := postJSON("/api/connect", connectRequest{
+		Backend:   "langfuse-ch",
+		BaseURL:   mockA.URL,
+		ProjectID: "proj-ch-42",
+		Database:  "default",
+		User:      chUser,
+		Password:  chPass,
+		Remember:  true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("connect langfuse-ch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), chPass) {
+		t.Fatalf("connect response leaked password")
+	}
+
+	// Verify GET /api/connection returns saved summary without leaking password.
+	getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/connection", nil)
+	getReq.Header.Set("X-Seismo-Token", srv.Token())
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/connection status=%d", getRec.Code)
+	}
+	if strings.Contains(getRec.Body.String(), chPass) {
+		t.Fatalf("GET /api/connection leaked password")
+	}
+	var snap connectionResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode connection response: %v", err)
+	}
+	if snap.Backend != "langfuse-ch" || len(snap.SavedBackends) != 1 || snap.SavedBackends[0].ProjectID != "proj-ch-42" {
+		t.Fatalf("unexpected connection snapshot: %+v", snap)
+	}
+
+	// Reconnecting to same URL with blank password reuses saved credentials.
+	reuseRec := postJSON("/api/connect", connectRequest{
+		Backend: "langfuse-ch",
+		BaseURL: mockA.URL,
+	})
+	if reuseRec.Code != http.StatusOK {
+		t.Fatalf("same-URL saved reuse failed: status=%d body=%s", reuseRec.Code, reuseRec.Body.String())
+	}
+
+	// Connecting to a different URL with blank password MUST NOT reuse saved credentials.
+	otherRec := postJSON("/api/connect", connectRequest{
+		Backend:   "langfuse-ch",
+		BaseURL:   mockB.URL,
+		ProjectID: "proj-ch-42",
+	})
+	if otherRec.Code == http.StatusOK {
+		t.Fatalf("expected different-URL connect without password to fail auth, got 200")
+	}
+
+	// Forget saved backend cleanly removes it.
+	forgetRec := postJSON("/api/disconnect", disconnectRequest{Backend: "langfuse-ch", Forget: true})
+	if forgetRec.Code != http.StatusOK {
+		t.Fatalf("disconnect+forget status=%d body=%s", forgetRec.Code, forgetRec.Body.String())
 	}
 }

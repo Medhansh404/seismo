@@ -21,7 +21,7 @@
     <div id="kpi-bar" class="kpi-bar" aria-label="Trace KPIs"></div>
 
     <div class="topbar-actions">
-      <button type="button" id="connect-btn" class="btn btn-subtle" title="Connect to Langfuse, LangSmith, MLflow, Tempo, or ClickHouse">
+      <button type="button" id="connect-btn" class="btn btn-subtle" title="Connect to Langfuse, Langfuse CH, LangSmith, MLflow, Tempo, or ClickHouse">
         <span id="connect-dot" class="status-dot" aria-hidden="true"></span>
         <span id="connect-btn-label">Connect</span>
       </button>
@@ -297,6 +297,7 @@
 
       <div id="connect-backend-tabs" class="connect-tabs" role="tablist" aria-label="Observability backends">
         <button type="button" class="seg-btn active" role="tab" data-connect-backend="langfuse">Langfuse</button>
+        <button type="button" class="seg-btn" role="tab" data-connect-backend="langfuse-ch">Langfuse CH</button>
         <button type="button" class="seg-btn" role="tab" data-connect-backend="langsmith">LangSmith</button>
         <button type="button" class="seg-btn" role="tab" data-connect-backend="mlflow">MLflow</button>
         <button type="button" class="seg-btn" role="tab" data-connect-backend="tempo">Tempo</button>
@@ -347,7 +348,11 @@
             <input type="password" id="conn-tempo-token" class="text-input" autocomplete="new-password" placeholder="Optional Grafana/Tempo token">
           </label>
 
-          <label class="form-field" data-backends="clickhouse">
+          <label class="form-field" data-backends="langfuse-ch">
+            <span class="form-label">Project ID</span>
+            <input type="text" id="conn-project-id" class="text-input" placeholder="Langfuse project ID">
+          </label>
+          <label class="form-field" data-backends="clickhouse,langfuse-ch">
             <span class="form-label">Database</span>
             <input type="text" id="conn-database" class="text-input" placeholder="default">
           </label>
@@ -355,11 +360,11 @@
             <span class="form-label">Table</span>
             <input type="text" id="conn-table" class="text-input" placeholder="otel_traces">
           </label>
-          <label class="form-field" data-backends="clickhouse">
+          <label class="form-field" data-backends="clickhouse,langfuse-ch">
             <span class="form-label">User (optional)</span>
             <input type="text" id="conn-user" class="text-input" placeholder="default">
           </label>
-          <label class="form-field" data-backends="clickhouse">
+          <label class="form-field" data-backends="clickhouse,langfuse-ch">
             <span class="form-label">Password (optional)</span>
             <input type="password" id="conn-password" class="text-input" autocomplete="new-password" placeholder="Optional password">
           </label>

@@ -27,7 +27,7 @@ func ToolDefinitions() []Tool {
 		{
 			Name:        "triage",
 			Description: "Compact trace summary (<=300 tok): active/wall time, idle gaps, top anomalies.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"},"format":{"type":"string"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"idle_threshold":{"type":"string"},"format":{"type":"string"},"fast":{"type":"boolean"}}}`),
 		},
 		{
 			Name:        "profile",
@@ -88,6 +88,7 @@ type triageArgs struct {
 	sourceArgs
 	IdleThreshold string `json:"idle_threshold"`
 	Format        string `json:"format"`
+	Fast          bool   `json:"fast"`
 }
 
 type profileArgs struct {
@@ -185,6 +186,28 @@ func (d *Dispatcher) callTriage(ctx context.Context, raw json.RawMessage) CallTo
 	if err != nil {
 		return errorResult(err.Error())
 	}
+	if args.Fast && d.usesConnector(args.sourceArgs) {
+		conn, traceID, _, err := d.resolveConnector(args.sourceArgs)
+		if err != nil {
+			return errorResult(err.Error())
+		}
+		if rt, ok := conn.(ingest.RemoteTriager); ok {
+			summary, err := rt.TriageRemote(ctx, traceID, ingest.RemoteTriageOptions{
+				IdleGapThreshold: pcfg.IdleGapThreshold,
+			})
+			if err != nil {
+				return errorResult(err.Error())
+			}
+			if strings.EqualFold(strings.TrimSpace(args.Format), "json") {
+				return jsonResult(summary)
+			}
+			out := profiler.FormatTriageCompact(summary)
+			if summary.Approximate && !strings.Contains(out, "[approximate]") {
+				out = strings.TrimRight(out, "\n") + "\n[approximate]"
+			}
+			return textResult(out)
+		}
+	}
 	tr, err := d.loadTrace(ctx, args.sourceArgs)
 	if err != nil {
 		return errorResult(err.Error())
@@ -194,6 +217,19 @@ func (d *Dispatcher) callTriage(ctx context.Context, raw json.RawMessage) CallTo
 		return jsonResult(summary)
 	}
 	return textResult(profiler.FormatTriageCompact(summary))
+}
+
+func (d *Dispatcher) usesConnector(src sourceArgs) bool {
+	if strings.TrimSpace(src.File) != "" {
+		return false
+	}
+	if strings.TrimSpace(src.Backend) != "" || strings.TrimSpace(src.Trace) != "" {
+		return true
+	}
+	if strings.TrimSpace(d.cfg.DefaultFile) != "" {
+		return false
+	}
+	return d.cfg.Connector != nil || strings.TrimSpace(d.cfg.DefaultBackend) != ""
 }
 
 func (d *Dispatcher) callProfile(ctx context.Context, raw json.RawMessage) CallToolResult {
@@ -551,6 +587,14 @@ func buildConnector(backend, baseURL string) (ingest.Connector, error) {
 			BaseURL:  firstNonEmpty(baseURL, os.Getenv("CLICKHOUSE_URL")),
 			User:     os.Getenv("CLICKHOUSE_USER"),
 			Password: os.Getenv("CLICKHOUSE_PASSWORD"),
+		})
+	case "langfuse-ch":
+		return ingest.NewLangfuseCHConnector(ingest.LangfuseCHConfig{
+			BaseURL:   firstNonEmpty(baseURL, os.Getenv("LANGFUSE_CH_URL")),
+			Database:  os.Getenv("LANGFUSE_CH_DATABASE"),
+			ProjectID: os.Getenv("LANGFUSE_CH_PROJECT_ID"),
+			User:      os.Getenv("LANGFUSE_CH_USER"),
+			Password:  os.Getenv("LANGFUSE_CH_PASSWORD"),
 		})
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", backend)

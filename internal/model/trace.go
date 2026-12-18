@@ -222,4 +222,6 @@ type TraceSummary struct {
 	ErrorCount     int               `json:"error_count"`
 	Episodes       []Episode         `json:"episodes,omitempty"`
 	Anomalies      []AnomalyBookmark `json:"anomalies,omitempty"`
+	Approximate    bool              `json:"approximate,omitempty"`
+	Partial        bool              `json:"partial,omitempty"`
 }

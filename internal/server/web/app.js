@@ -238,15 +238,20 @@ function savePinnedCards() {
   } catch (_) {}
 }
 
-function showBanner(message, isError = false) {
+function showBanner(message, variant = 'success') {
   if (!dom.statusBanner) return;
+  const kind = variant === true || variant === 'error'
+    ? 'error'
+    : variant === 'warning'
+      ? 'warning'
+      : 'success';
   dom.statusBanner.textContent = message;
-  dom.statusBanner.classList.remove('hidden', 'error', 'success');
-  dom.statusBanner.classList.add(isError ? 'error' : 'success');
+  dom.statusBanner.classList.remove('hidden', 'error', 'success', 'warning');
+  dom.statusBanner.classList.add(kind);
   if (state.bannerTimer) clearTimeout(state.bannerTimer);
   state.bannerTimer = setTimeout(() => {
     dom.statusBanner.classList.add('hidden');
-  }, isError ? 6000 : 3000);
+  }, kind === 'success' ? 3000 : 6000);
 }
 
 async function apiFetchWithMeta(url, options = {}) {
@@ -330,6 +335,14 @@ async function loadAll() {
     renderHotspotsView();
     renderCardsView();
 
+    if (profile?.summary?.partial) {
+      showPartialTraceBanner(
+        profile.summary.trace_id || state.connection.trace_id || '',
+        profile.summary.span_count || 0,
+        profile.summary.expected_spans || 0
+      );
+    }
+
     if (state.activeTab === 'flamegraph') {
       await loadFlamegraph();
     } else if (state.activeTab === 'graph' && state.graphMode === 'flow') {
@@ -345,10 +358,21 @@ function renderHeader() {
   if (!s) return;
 
   if (dom.traceBadge) {
-    dom.traceBadge.replaceChildren(
+    const nodes = [
       el('span', 'trace-id', s.trace_id || 'unknown-trace'),
-      el('span', 'shape-pill', (s.workflow_shape || 'unknown').replace(/_/g, ' '))
-    );
+      el('span', 'shape-pill', (s.workflow_shape || 'unknown').replace(/_/g, ' ')),
+    ];
+    if (s.partial) {
+      const partialPill = el('span', 'partial-pill', 'PARTIAL');
+      if (s.expected_spans > 0) {
+        const pct = Math.min(99, Math.max(1, Math.floor(((s.span_count || 0) * 100) / s.expected_spans)));
+        partialPill.title = `Partial trace: ${(s.span_count || 0).toLocaleString()} / ${s.expected_spans.toLocaleString()} spans (${pct}%)`;
+      } else {
+        partialPill.title = `Partial trace: ${(s.span_count || 0).toLocaleString()} spans loaded`;
+      }
+      nodes.push(partialPill);
+    }
+    dom.traceBadge.replaceChildren(...nodes);
   }
 
   if (dom.kpiBar) {
@@ -1978,10 +2002,22 @@ function stopLoadProgressPolling() {
   if (dom.traceLoadProgress) dom.traceLoadProgress.classList.add('hidden');
 }
 
-function showPartialTraceBanner(traceId, spanCount) {
+function showPartialTraceBanner(traceId, spanCount, expectedSpans = 0) {
   if (!dom.statusBanner) return;
-  dom.statusBanner.classList.remove('hidden', 'error');
-  const msg = el('span', '', `Partial trace ${traceId} (${spanCount.toLocaleString()} spans loaded & checkpointed). `);
+  if (state.bannerTimer) {
+    clearTimeout(state.bannerTimer);
+    state.bannerTimer = null;
+  }
+  dom.statusBanner.classList.remove('hidden', 'error', 'success');
+  dom.statusBanner.classList.add('warning');
+  let detail;
+  if (expectedSpans > 0) {
+    const pct = Math.min(99, Math.max(1, Math.floor((spanCount * 100) / expectedSpans)));
+    detail = `${spanCount.toLocaleString()} / ${expectedSpans.toLocaleString()} spans (${pct}%) loaded & checkpointed`;
+  } else {
+    detail = `${spanCount.toLocaleString()} spans loaded & checkpointed`;
+  }
+  const msg = el('span', '', `Partial trace ${traceId} (${detail}). `);
   const btn = el('button', 'btn btn-subtle btn-xs', 'Continue Loading');
   btn.type = 'button';
   btn.addEventListener('click', () => {
@@ -2066,14 +2102,14 @@ async function loadRemoteTrace(traceId, opts = {}) {
     closeInspector();
     await loadAll();
     if (summary.partial) {
-      showPartialTraceBanner(id, summary.span_count || 0);
+      showPartialTraceBanner(id, summary.span_count || 0, summary.expected_spans || 0);
     } else {
       showBanner(`Loaded trace ${id} (${summary.span_count || 0} spans)`);
     }
   } catch (err) {
     stopLoadProgressPolling();
     if (err && err.name === 'AbortError') {
-      showBanner(`Stopped loading trace ${id} — fetched pages remain checkpointed on disk.`);
+      showBanner(`Stopped loading trace ${id} — fetched pages remain checkpointed on disk.`, 'warning');
     } else {
       setConnectError(`Failed to load trace ${id}: ${err.message}`);
     }

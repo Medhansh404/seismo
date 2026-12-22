@@ -66,17 +66,20 @@ type Server struct {
 	configDir     string
 	onReady       func(launchURL string)
 
-	configMu    sync.Mutex
-	loadMu      sync.RWMutex
-	loadProg    loadProgressState
-	mu          sync.RWMutex
-	trace       *profiler.Trace
-	traceFile   string
-	connector   ingest.Connector
-	connBaseURL string
-	connHint    string
-	traceID     string
-	traceRev    uint64
+	configMu           sync.Mutex
+	loadOpMu           sync.Mutex
+	loadMu             sync.RWMutex
+	loadProg           loadProgressState
+	mu                 sync.RWMutex
+	trace              *profiler.Trace
+	traceFile          string
+	connector          ingest.Connector
+	connBaseURL        string
+	connHint           string
+	traceID            string
+	tracePartial       bool
+	traceExpectedSpans int
+	traceRev           uint64
 
 	cachedProfile     *profiler.ProfileReport
 	cachedProfileRev  uint64
@@ -374,8 +377,12 @@ func (s *Server) handleTriage(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	tr := s.activeTrace()
+	tr, _, partial, expectedSpans := s.activeTraceState()
 	summary := profiler.Triage(tr, s.profilerConfig())
+	if partial {
+		summary.Partial = true
+		summary.ExpectedSpans = expectedSpans
+	}
 	compact := profiler.FormatTriageCompact(summary)
 	writeJSON(w, http.StatusOK, triageResponse{
 		Summary: summary,
@@ -641,6 +648,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	s.trace = tr
 	s.traceFile = ""
 	s.traceID = tr.TraceID
+	s.tracePartial = false
+	s.traceExpectedSpans = 0
 	s.traceRev++
 	s.cachedProfile = nil
 	s.cachedProfileRev = 0
@@ -670,14 +679,21 @@ func (s *Server) activeTrace() *profiler.Trace {
 	return tr
 }
 
-func (s *Server) activeTraceWithRev() (*profiler.Trace, uint64) {
+func (s *Server) activeTraceState() (*profiler.Trace, uint64, bool, int) {
 	s.mu.RLock()
 	tr := s.trace
 	rev := s.traceRev
+	partial := s.tracePartial
+	expectedSpans := s.traceExpectedSpans
 	s.mu.RUnlock()
 	if tr == nil {
-		return &profiler.Trace{}, rev
+		return &profiler.Trace{}, rev, partial, expectedSpans
 	}
+	return tr, rev, partial, expectedSpans
+}
+
+func (s *Server) activeTraceWithRev() (*profiler.Trace, uint64) {
+	tr, rev, _, _ := s.activeTraceState()
 	return tr, rev
 }
 
@@ -690,8 +706,12 @@ func (s *Server) cachedProfileReport() profiler.ProfileReport {
 	}
 	s.mu.RUnlock()
 
-	tr, rev := s.activeTraceWithRev()
+	tr, rev, partial, expectedSpans := s.activeTraceState()
 	rep := profiler.Profile(tr, s.profilerConfig())
+	if partial {
+		rep.Summary.Partial = true
+		rep.Summary.ExpectedSpans = expectedSpans
+	}
 
 	s.mu.Lock()
 	if s.traceRev == rev {

@@ -174,6 +174,13 @@ kbd {
   color: var(--emerald);
 }
 
+.status-banner.warning,
+.status-banner.is-warning {
+  border-color: var(--amber);
+  background: var(--surface);
+  color: var(--amber);
+}
+
 /* Top header bar */
 .topbar {
   position: sticky;
@@ -219,7 +226,7 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  max-width: 340px;
+  max-width: 440px;
   padding: 3px 9px;
   background: var(--elevated);
   border: 1px solid var(--border);
@@ -244,6 +251,19 @@ kbd {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.partial-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  border: 1px solid var(--amber);
+  color: var(--amber);
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;

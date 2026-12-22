@@ -666,3 +666,131 @@ func mustDecode(t *testing.T, data []byte, dst any) {
 		t.Fatalf("json.Unmarshal failed: %v (body=%s)", err, string(data))
 	}
 }
+
+func TestPartialStatusPersistsAcrossProfileTriageAndClears(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-persist", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+		{SpanID: "sp-2", TraceID: "tr-persist", Name: "step_2", Kind: model.SpanKindTool, StartTime: now.Add(time.Second), EndTime: now.Add(2 * time.Second), Status: model.SpanStatusOK},
+	}
+	conn := &stubPartialModeConnector{headers: hdrs, partial: true, expectedTotal: 10}
+	tok := testToken()
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		AuthToken: tok,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	body, _ := json.Marshal(loadTraceRequest{TraceID: "tr-persist"})
+	rec := doReq(srv, http.MethodPost, "/api/traces/load", "", "", tok, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial load status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// /api/profile retains partial=true and expected_spans=10.
+	profRec := doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	if profRec.Code != http.StatusOK {
+		t.Fatalf("/api/profile status=%d", profRec.Code)
+	}
+	var prof profiler.ProfileReport
+	mustDecode(t, profRec.Body.Bytes(), &prof)
+	if !prof.Summary.Partial || prof.Summary.ExpectedSpans != 10 {
+		t.Fatalf("/api/profile summary partial=%v expected_spans=%d, want true/10", prof.Summary.Partial, prof.Summary.ExpectedSpans)
+	}
+
+	// /api/triage retains partial=true and expected_spans=10.
+	triRec := doReq(srv, http.MethodGet, "/api/triage", "", "", tok, nil)
+	if triRec.Code != http.StatusOK {
+		t.Fatalf("/api/triage status=%d", triRec.Code)
+	}
+	var tri triageResponse
+	mustDecode(t, triRec.Body.Bytes(), &tri)
+	if !tri.Summary.Partial || tri.Summary.ExpectedSpans != 10 {
+		t.Fatalf("/api/triage summary partial=%v expected_spans=%d, want true/10", tri.Summary.Partial, tri.Summary.ExpectedSpans)
+	}
+
+	// Complete load clears partial status in both /api/profile and /api/triage.
+	conn.partial = false
+	rec = doReq(srv, http.MethodPost, "/api/traces/load", "", "", tok, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("complete load status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	profRec = doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	var profAfterComplete profiler.ProfileReport
+	mustDecode(t, profRec.Body.Bytes(), &profAfterComplete)
+	if profAfterComplete.Summary.Partial || profAfterComplete.Summary.ExpectedSpans != 0 {
+		t.Fatalf("complete load did not clear /api/profile partial=%v expected_spans=%d", profAfterComplete.Summary.Partial, profAfterComplete.Summary.ExpectedSpans)
+	}
+	triRec = doReq(srv, http.MethodGet, "/api/triage", "", "", tok, nil)
+	var triAfterComplete triageResponse
+	mustDecode(t, triRec.Body.Bytes(), &triAfterComplete)
+	if triAfterComplete.Summary.Partial || triAfterComplete.Summary.ExpectedSpans != 0 {
+		t.Fatalf("complete load did not clear /api/triage partial=%v expected_spans=%d", triAfterComplete.Summary.Partial, triAfterComplete.Summary.ExpectedSpans)
+	}
+
+	// Load partial again, then verify /api/upload clears partial status.
+	conn.partial = true
+	rec = doReq(srv, http.MethodPost, "/api/traces/load", "", "", tok, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-partial load status=%d", rec.Code)
+	}
+	fixtureBytes, err := os.ReadFile(multidayFixture)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	upRec := doReq(srv, http.MethodPost, "/api/upload", "", "", tok, fixtureBytes)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("/api/upload status=%d body=%s", upRec.Code, upRec.Body.String())
+	}
+	profRec = doReq(srv, http.MethodGet, "/api/profile", "", "", tok, nil)
+	var profAfterUpload profiler.ProfileReport
+	mustDecode(t, profRec.Body.Bytes(), &profAfterUpload)
+	if profAfterUpload.Summary.Partial || profAfterUpload.Summary.ExpectedSpans != 0 {
+		t.Fatalf("/api/upload did not clear /api/profile partial=%v expected_spans=%d", profAfterUpload.Summary.Partial, profAfterUpload.Summary.ExpectedSpans)
+	}
+	triRec = doReq(srv, http.MethodGet, "/api/triage", "", "", tok, nil)
+	var triAfterUpload triageResponse
+	mustDecode(t, triRec.Body.Bytes(), &triAfterUpload)
+	if triAfterUpload.Summary.Partial || triAfterUpload.Summary.ExpectedSpans != 0 {
+		t.Fatalf("/api/upload did not clear /api/triage partial=%v expected_spans=%d", triAfterUpload.Summary.Partial, triAfterUpload.Summary.ExpectedSpans)
+	}
+}
+
+func TestEmbeddedWebPartialBannerAndBadgeAssets(t *testing.T) {
+	srv := newFixtureServer(t, Config{AuthToken: testToken()})
+
+	cssRec := doReq(srv, http.MethodGet, "/styles.css", "", "", "", nil)
+	if cssRec.Code != http.StatusOK {
+		t.Fatalf("GET /styles.css status=%d", cssRec.Code)
+	}
+	css := cssRec.Body.String()
+	for _, want := range []string{".status-banner.warning", "var(--amber)", ".partial-pill"} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("styles.css missing %q", want)
+		}
+	}
+
+	jsRec := doReq(srv, http.MethodGet, "/app.js", "", "", "", nil)
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js status=%d", jsRec.Code)
+	}
+	js := jsRec.Body.String()
+	for _, want := range []string{
+		"function showPartialTraceBanner(traceId, spanCount, expectedSpans = 0)",
+		"clearTimeout(state.bannerTimer)",
+		"dom.statusBanner.classList.remove('hidden', 'error', 'success')",
+		"dom.statusBanner.classList.add('warning')",
+		"Continue Loading",
+		"'PARTIAL'",
+		"expected_spans",
+		"Stopped loading trace ${id} — fetched pages remain checkpointed on disk.`, 'warning'",
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}

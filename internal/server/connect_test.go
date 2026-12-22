@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -977,11 +978,11 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	if err := json.Unmarshal(partRec.Body.Bytes(), &partSum); err != nil {
 		t.Fatalf("decode partial summary: %v", err)
 	}
-	if !partSum.Partial || partSum.SpanCount != 2 {
-		t.Fatalf("expected partial=true span_count=2, got %+v", partSum)
+	if !partSum.Partial || partSum.SpanCount != 2 || partSum.ExpectedSpans != 10 {
+		t.Fatalf("expected partial=true span_count=2 expected_spans=10, got %+v", partSum)
 	}
 
-	// Progress snapshot carries eta_seconds from the fetch callback.
+	// Progress snapshot carries eta_seconds from the fetch callback and never reports 100% on partial load.
 	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
 	progReq.Header.Set("X-Seismo-Token", srv.Token())
 	progRec := httptest.NewRecorder()
@@ -990,8 +991,8 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
 		t.Fatalf("decode progress: %v", err)
 	}
-	if prog.ETASeconds != 42 || prog.Phase != "partial" {
-		t.Fatalf("expected eta_seconds=42 phase=partial, got %+v", prog)
+	if prog.ETASeconds != 42 || prog.Phase != "partial" || prog.Percent != 20 || prog.TotalSpans != 10 {
+		t.Fatalf("expected eta_seconds=42 phase=partial percent=20 total_spans=10, got %+v", prog)
 	}
 
 	// Fast triage delegates to RemoteTriager without full header fetch.
@@ -1005,5 +1006,235 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	}
 	if !fastSum.Approximate || fastSum.SpanCount != 33736 || conn.fastCalls != 1 {
 		t.Fatalf("unexpected fast summary=%+v fastCalls=%d", fastSum, conn.fastCalls)
+	}
+}
+
+func TestUpdateLoadProgressMonotonicDuringFetching(t *testing.T) {
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	srv.startLoadProgress("tr-mono", "langfuse")
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "fetching",
+		SpansFetched: 25370,
+		TotalSpans:   33736,
+		PagesFetched: 254,
+		TotalPages:   338,
+		Percent:      75,
+	})
+	// Out-of-order worker reporting lower counts must not regress progress during fetching.
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "fetching",
+		SpansFetched: 25092,
+		TotalSpans:   33000,
+		PagesFetched: 251,
+		TotalPages:   330,
+		Percent:      74,
+	})
+
+	srv.loadMu.RLock()
+	snap := srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.SpansFetched != 25370 || snap.PagesFetched != 254 || snap.TotalSpans != 33736 || snap.Percent != 75 {
+		t.Fatalf("fetching progress regressed: %+v", snap)
+	}
+
+	// Indexing phase may set final deduplicated count and partial percent (including -1 when unknown).
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		SpansFetched: 22871,
+		TotalSpans:   33736,
+		Percent:      67,
+	})
+	srv.loadMu.RLock()
+	snap = srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.Phase != "indexing" || snap.SpansFetched != 22871 || snap.TotalSpans != 33736 || snap.Percent != 67 {
+		t.Fatalf("indexing progress mismatch: %+v", snap)
+	}
+
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		SpansFetched: 22871,
+		Percent:      -1,
+	})
+	srv.loadMu.RLock()
+	snap = srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.Percent != -1 {
+		t.Fatalf("expected indeterminate indexing percent=-1, got %d", snap.Percent)
+	}
+}
+
+type stubPartialModeConnector struct {
+	headers       []model.SpanHeader
+	partial       bool
+	expectedTotal int
+	onFetch       func(ctx context.Context, traceID string)
+}
+
+func (s *stubPartialModeConnector) Name() string { return "langfuse" }
+func (s *stubPartialModeConnector) ListTraces(context.Context, ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return nil, nil
+}
+func (s *stubPartialModeConnector) FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	if s.onFetch != nil {
+		s.onFetch(ctx, traceID)
+	}
+	if s.partial {
+		return nil, &ingest.PartialFetchError{
+			Fetched:    len(s.headers),
+			TotalSpans: s.expectedTotal,
+			Headers:    s.headers,
+			Cause:      errors.New("incomplete fetch"),
+		}
+	}
+	return s.headers, nil
+}
+func (s *stubPartialModeConnector) FetchPayload(context.Context, model.PayloadRef) (ingest.RawPayload, error) {
+	return ingest.RawPayload{}, nil
+}
+
+func TestLoadTracePartialUnknownTotalAndClamp(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-unk", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+		{SpanID: "sp-2", TraceID: "tr-unk", Name: "step_2", Kind: model.SpanKindTool, StartTime: now.Add(time.Second), EndTime: now.Add(2 * time.Second), Status: model.SpanStatusOK},
+	}
+
+	conn := &stubPartialModeConnector{headers: hdrs, partial: true, expectedTotal: 0}
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postLoad := func(traceID string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(loadTraceRequest{TraceID: traceID})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := postLoad("tr-unk")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial unknown-total load code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum model.TraceSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if !sum.Partial || sum.ExpectedSpans != 0 {
+		t.Fatalf("expected partial=true expected_spans=0, got %+v", sum)
+	}
+
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	var prog loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if prog.Phase != "partial" || prog.Percent != -1 {
+		t.Fatalf("expected phase=partial percent=-1 for unknown total, got %+v", prog)
+	}
+
+	// Even when fetched == expectedTotal on a partial error, percent must clamp to 99 (never 100).
+	if got := partialLoadPercent(2, 2); got != 99 {
+		t.Fatalf("partialLoadPercent(2, 2) = %d, want 99", got)
+	}
+	if got := partialLoadPercent(1, 1000); got != 1 {
+		t.Fatalf("partialLoadPercent(1, 1000) = %d, want 1", got)
+	}
+	if got := partialLoadPercent(5, 0); got != -1 {
+		t.Fatalf("partialLoadPercent(5, 0) = %d, want -1", got)
+	}
+}
+
+func TestHandleLoadTraceSerializesConcurrentLoads(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-ser", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+
+	conn := &stubPartialModeConnector{
+		headers: hdrs,
+		onFetch: func(_ context.Context, _ string) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if callNum.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+		},
+	}
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	doLoad := func() int {
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-ser"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codes[0] = doLoad()
+	}()
+
+	<-firstEntered
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codes[1] = doLoad()
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+
+	if codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+		t.Fatalf("expected both serialized loads to succeed, got codes=%v", codes)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent FetchHeaders = %d, want 1", got)
 	}
 }

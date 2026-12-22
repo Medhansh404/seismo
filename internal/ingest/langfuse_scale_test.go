@@ -137,6 +137,8 @@ func TestLangfuseAIMDFloorExhaustion(t *testing.T) {
 
 func TestLangfuseAIMDV1HalvingAndConcurrencyDrop(t *testing.T) {
 	pub, sec := lfTestKeys()
+	const totalSpans = 75
+	all := makeV1MockObs(totalSpans, "tr-aimd-v1", 0, 0)
 	var seenLimits []int
 	var mu sync.Mutex
 	var inFlight atomic.Int32
@@ -169,8 +171,7 @@ func TestLangfuseAIMDV1HalvingAndConcurrencyDrop(t *testing.T) {
 		defer inFlight.Add(-1)
 		time.Sleep(2 * time.Millisecond)
 
-		fmt.Fprintf(w, `{"data":[{"id":"v1-%d","traceId":"tr-aimd-v1","type":"TOOL","name":"s","startTime":"2026-01-02T10:00:%02dZ","endTime":"2026-01-02T10:00:%02dZ"}],"meta":{"page":%d,"limit":%d,"totalItems":3,"totalPages":3}}`,
-			page, page, page+1, page, limit)
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
 	}))
 	defer srv.Close()
 
@@ -189,8 +190,8 @@ func TestLangfuseAIMDV1HalvingAndConcurrencyDrop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchHeaders v1: %v", err)
 	}
-	if len(headers) != 3 {
-		t.Fatalf("expected 3 headers, got %d", len(headers))
+	if len(headers) != totalSpans {
+		t.Fatalf("expected %d headers, got %d", totalSpans, len(headers))
 	}
 	if conn.aimd.v1Concurrency() != 1 {
 		t.Fatalf("expected v1 concurrency to drop to 1, got %d", conn.aimd.v1Concurrency())
@@ -742,6 +743,8 @@ func TestLangfuseProgressCallback(t *testing.T) {
 func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
 	pub, sec := lfTestKeys()
 	ckptDir := filepath.Join(t.TempDir(), "ckpt")
+	const totalSpans = 500
+	all := makeV1MockObs(totalSpans, "tr-v1-ckpt", 0, 0)
 	var failPage4 atomic.Bool
 	failPage4.Store(true)
 
@@ -759,6 +762,10 @@ func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
 			return
 		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = lfPageLimit
+		}
 		mu.Lock()
 		requestedPages = append(requestedPages, page)
 		mu.Unlock()
@@ -767,17 +774,7 @@ func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
 			_, _ = w.Write([]byte("hard error page 4"))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]any{{
-				"id":        fmt.Sprintf("v1-p%d", page),
-				"traceId":   "tr-v1-ckpt",
-				"type":      "SPAN",
-				"name":      fmt.Sprintf("step-%d", page),
-				"startTime": fmt.Sprintf("2026-03-10T10:00:0%dZ", page),
-				"endTime":   fmt.Sprintf("2026-03-10T10:00:1%dZ", page),
-			}},
-			"meta": map[string]any{"page": page, "limit": 100, "totalItems": 5, "totalPages": 5},
-		})
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
 	}))
 	defer srv.Close()
 
@@ -800,8 +797,8 @@ func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
 	if !errors.As(err, &partial) {
 		t.Fatalf("expected *PartialFetchError, got %T (%v)", err, err)
 	}
-	if len(partial.Headers) == 0 || partial.Fetched != len(partial.Headers) || partial.TotalSpans != 5 {
-		t.Fatalf("expected preserved partial headers and TotalSpans=5, got fetched=%d len=%d total=%d", partial.Fetched, len(partial.Headers), partial.TotalSpans)
+	if len(partial.Headers) == 0 || partial.Fetched != len(partial.Headers) || partial.TotalSpans != totalSpans {
+		t.Fatalf("expected preserved partial headers and TotalSpans=%d, got fetched=%d len=%d total=%d", totalSpans, partial.Fetched, len(partial.Headers), partial.TotalSpans)
 	}
 
 	failPage4.Store(false)
@@ -813,8 +810,8 @@ func TestLangfuseV1ConcurrentCheckpointResumeAndPartialHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume FetchHeaders: %v", err)
 	}
-	if len(headers) != 5 {
-		t.Fatalf("expected 5 resumed headers, got %d", len(headers))
+	if len(headers) != totalSpans {
+		t.Fatalf("expected %d resumed headers, got %d", totalSpans, len(headers))
 	}
 	mu.Lock()
 	for _, p := range requestedPages {
@@ -1549,5 +1546,86 @@ func TestLangfuseV1MonotonicUniqueProgress(t *testing.T) {
 	}
 	if maxSpans != totalSpans {
 		t.Fatalf("final reported SpansFetched=%d want %d", maxSpans, totalSpans)
+	}
+}
+
+func TestLangfuseV1ServerLimitCapWithAIMDShrink(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalSpans = 250
+	all := makeV1MockObs(totalSpans, "tr-cap-shrink", 0, 0)
+
+	var mu sync.Mutex
+	var seenEffectiveLimits []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 || limit > 50 {
+			limit = 50
+		}
+		offset := (page - 1) * limit
+		mu.Lock()
+		seenEffectiveLimits = append(seenEffectiveLimits, limit)
+		mu.Unlock()
+
+		// Inject 504 on chunk 3 at capped limit=50 until AIMD shrinks below 50.
+		if limit == 50 && offset >= 100 && offset < 150 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504 chunk 3"))
+			return
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-cap-shrink")
+	if err != nil {
+		t.Fatalf("FetchHeaders server limit cap: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans, want %d", len(headers), totalSpans)
+	}
+
+	seen := make(map[string]int, len(headers))
+	for _, h := range headers {
+		seen[h.SpanID]++
+	}
+	if len(seen) != totalSpans {
+		t.Fatalf("got %d unique spans, want %d", len(seen), totalSpans)
+	}
+	for i := 0; i < totalSpans; i++ {
+		id := fmt.Sprintf("sp-%05d", i)
+		if seen[id] != 1 {
+			t.Fatalf("span %s count=%d, want 1", id, seen[id])
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawBelow50 := false
+	for _, lim := range seenEffectiveLimits {
+		if lim < 50 {
+			sawBelow50 = true
+			break
+		}
+	}
+	if !sawBelow50 {
+		t.Fatalf("expected AIMD to shrink below 50, saw effective limits %v", seenEffectiveLimits)
 	}
 }

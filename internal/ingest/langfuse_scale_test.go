@@ -1366,8 +1366,7 @@ func TestLangfuseV1PermanentHoleRefusalAndRetryUnion(t *testing.T) {
 	const totalSpans = 300
 	all := makeV1MockObs(totalSpans, "tr-hole", 0, 0)
 
-	// Run 1 drops rows 110..119 (returns duplicates of 100..109 instead).
-	// Run 2 restores 110..119 but drops 0..4 (returns duplicates of 5..9), testing union with .part.jsonl!
+	// Run 1 drops 110..119; run 2 restores them while dropping 0..4 to verify .part.jsonl union.
 	var runPhase atomic.Int32
 	runPhase.Store(1)
 

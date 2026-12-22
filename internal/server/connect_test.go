@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -599,9 +602,74 @@ func TestConfigStore_RejectsSymlink(t *testing.T) {
 	}
 }
 
+type mockObservation struct {
+	ID        string `json:"id"`
+	TraceID   string `json:"traceId"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	StartTime string `json:"startTime"`
+	EndTime   string `json:"endTime"`
+}
+
+func buildMockObservations(traceID string, count int) []mockObservation {
+	base := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	out := make([]mockObservation, count)
+	for i := 0; i < count; i++ {
+		obsType := "SPAN"
+		if i%2 == 0 {
+			obsType = "GENERATION"
+		}
+		start := base.Add(time.Duration(i) * time.Second)
+		out[i] = mockObservation{
+			ID:        fmt.Sprintf("obs-%d", i+1),
+			TraceID:   traceID,
+			Name:      fmt.Sprintf("step_%d", i+1),
+			Type:      obsType,
+			StartTime: start.Format(time.RFC3339),
+			EndTime:   start.Add(time.Second).Format(time.RFC3339),
+		}
+	}
+	return out
+}
+
+func parsePageAndLimit(r *http.Request) (int, int) {
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < 1 {
+		limit = 100
+	}
+	return page, limit
+}
+
+func writeSlicedObservations(w http.ResponseWriter, rows []mockObservation, page, limit int) {
+	total := len(rows)
+	totalPages := (total + limit - 1) / limit
+	start := (page - 1) * limit
+	if start > total {
+		start = total
+	}
+	end := page * limit
+	if end > total {
+		end = total
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": rows[start:end],
+		"meta": map[string]int{
+			"page":       page,
+			"limit":      limit,
+			"totalItems": total,
+			"totalPages": totalPages,
+		},
+	})
+}
+
 func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 	lfPub := synthCred("pub", "2211")
 	lfSec := synthCred("sec", "6655")
+	dataset := buildMockObservations("tr-multi-1", 250)
 
 	var pageHits atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -615,21 +683,9 @@ func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"data":[{"id":"tr-multi-1","name":"multi-page-agent","timestamp":"2026-03-10T10:00:00Z"}]}`))
 		case "/api/public/observations":
-			page := r.URL.Query().Get("page")
-			if page == "" {
-				page = "1"
-			}
+			page, limit := parsePageAndLimit(r)
 			pageHits.Add(1)
-			switch page {
-			case "1":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p1-1","traceId":"tr-multi-1","name":"step_1","type":"GENERATION","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"},{"id":"obs-p1-2","traceId":"tr-multi-1","name":"step_2","type":"SPAN","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":1,"totalPages":3}}`))
-			case "2":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p2-1","traceId":"tr-multi-1","name":"step_3","type":"GENERATION","startTime":"2026-03-10T10:00:02Z","endTime":"2026-03-10T10:00:03Z"},{"id":"obs-p2-2","traceId":"tr-multi-1","name":"step_4","type":"SPAN","startTime":"2026-03-10T10:00:03Z","endTime":"2026-03-10T10:00:04Z"}],"meta":{"page":2,"totalPages":3}}`))
-			case "3":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p3-1","traceId":"tr-multi-1","name":"step_5","type":"GENERATION","startTime":"2026-03-10T10:00:04Z","endTime":"2026-03-10T10:00:05Z"},{"id":"obs-p3-2","traceId":"tr-multi-1","name":"step_6","type":"SPAN","startTime":"2026-03-10T10:00:05Z","endTime":"2026-03-10T10:00:06Z"}],"meta":{"page":3,"totalPages":3}}`))
-			default:
-				http.NotFound(w, r)
-			}
+			writeSlicedObservations(w, dataset, page, limit)
 		default:
 			http.NotFound(w, r)
 		}
@@ -676,8 +732,8 @@ func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 	if err := json.Unmarshal(loadRec.Body.Bytes(), &summary); err != nil {
 		t.Fatalf("decode summary: %v", err)
 	}
-	if summary.TraceID != "tr-multi-1" || summary.SpanCount != 6 {
-		t.Fatalf("summary = %+v, want trace_id=tr-multi-1 span_count=6", summary)
+	if summary.TraceID != "tr-multi-1" || summary.SpanCount != 250 {
+		t.Fatalf("summary = %+v, want trace_id=tr-multi-1 span_count=250", summary)
 	}
 	if got := pageHits.Load(); got != 3 {
 		t.Fatalf("observation page requests = %d, want 3", got)
@@ -799,8 +855,10 @@ func TestConnectLangfuseCHAndSecurityNonLeakage(t *testing.T) {
 func TestHandleLoadProgressEndpoint(t *testing.T) {
 	lfPub := synthCred("pub", "3011")
 	lfSec := synthCred("sec", "3022")
+	dataset := buildMockObservations("tr-prog-ui", 200)
 	page2Entered := make(chan struct{})
 	releasePage2 := make(chan struct{})
+	var page2Once sync.Once
 
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -810,13 +868,12 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 		case "/api/public/v2/observations":
 			w.WriteHeader(http.StatusNotFound)
 		case "/api/public/observations":
-			if r.URL.Query().Get("page") == "1" {
-				_, _ = w.Write([]byte(`{"data":[{"id":"o1","traceId":"tr-prog-ui","type":"SPAN","name":"s1","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":100,"totalItems":2,"totalPages":2}}`))
-				return
+			page, limit := parsePageAndLimit(r)
+			if page >= 2 {
+				page2Once.Do(func() { close(page2Entered) })
+				<-releasePage2
 			}
-			close(page2Entered)
-			<-releasePage2
-			_, _ = w.Write([]byte(`{"data":[{"id":"o2","traceId":"tr-prog-ui","type":"SPAN","name":"s2","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":2,"limit":100,"totalItems":2,"totalPages":2}}`))
+			writeSlicedObservations(w, dataset, page, limit)
 		default:
 			http.NotFound(w, r)
 		}
@@ -887,6 +944,16 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 	if loadRec.Code != http.StatusOK {
 		t.Fatalf("load status=%d body=%s", loadRec.Code, loadRec.Body.String())
 	}
+	var summary struct {
+		TraceID   string `json:"trace_id"`
+		SpanCount int    `json:"span_count"`
+	}
+	if err := json.Unmarshal(loadRec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if summary.TraceID != "tr-prog-ui" || summary.SpanCount != 200 {
+		t.Fatalf("summary = %+v, want trace_id=tr-prog-ui span_count=200", summary)
+	}
 
 	afterRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(afterRec, progReq)
@@ -894,7 +961,7 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 	if err := json.Unmarshal(afterRec.Body.Bytes(), &after); err != nil {
 		t.Fatalf("decode final progress: %v", err)
 	}
-	if after.Active || after.Phase != "done" || after.Percent != 100 {
+	if after.Active || after.Phase != "done" || after.Percent != 100 || after.SpansFetched != 200 || after.TotalSpans != 200 {
 		t.Fatalf("expected completed progress snapshot, got %+v", after)
 	}
 }
@@ -977,11 +1044,11 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	if err := json.Unmarshal(partRec.Body.Bytes(), &partSum); err != nil {
 		t.Fatalf("decode partial summary: %v", err)
 	}
-	if !partSum.Partial || partSum.SpanCount != 2 {
-		t.Fatalf("expected partial=true span_count=2, got %+v", partSum)
+	if !partSum.Partial || partSum.SpanCount != 2 || partSum.ExpectedSpans != 10 {
+		t.Fatalf("expected partial=true span_count=2 expected_spans=10, got %+v", partSum)
 	}
 
-	// Progress snapshot carries eta_seconds from the fetch callback.
+	// Progress snapshot carries eta_seconds from the fetch callback and never reports 100% on partial load.
 	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
 	progReq.Header.Set("X-Seismo-Token", srv.Token())
 	progRec := httptest.NewRecorder()
@@ -990,8 +1057,8 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
 		t.Fatalf("decode progress: %v", err)
 	}
-	if prog.ETASeconds != 42 || prog.Phase != "partial" {
-		t.Fatalf("expected eta_seconds=42 phase=partial, got %+v", prog)
+	if prog.ETASeconds != 42 || prog.Phase != "partial" || prog.Percent != 20 || prog.TotalSpans != 10 {
+		t.Fatalf("expected eta_seconds=42 phase=partial percent=20 total_spans=10, got %+v", prog)
 	}
 
 	// Fast triage delegates to RemoteTriager without full header fetch.
@@ -1005,5 +1072,321 @@ func TestLoadTracePartialAndFastAndETA(t *testing.T) {
 	}
 	if !fastSum.Approximate || fastSum.SpanCount != 33736 || conn.fastCalls != 1 {
 		t.Fatalf("unexpected fast summary=%+v fastCalls=%d", fastSum, conn.fastCalls)
+	}
+}
+
+func TestUpdateLoadProgressMonotonicDuringFetching(t *testing.T) {
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	srv.startLoadProgress("tr-mono", "langfuse")
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "fetching",
+		SpansFetched: 25370,
+		TotalSpans:   33736,
+		PagesFetched: 254,
+		TotalPages:   338,
+		Percent:      75,
+	})
+	// Out-of-order worker reporting lower counts must not regress progress during fetching.
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "fetching",
+		SpansFetched: 25092,
+		TotalSpans:   33000,
+		PagesFetched: 251,
+		TotalPages:   330,
+		Percent:      74,
+	})
+
+	srv.loadMu.RLock()
+	snap := srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.SpansFetched != 25370 || snap.PagesFetched != 254 || snap.TotalSpans != 33736 || snap.Percent != 75 {
+		t.Fatalf("fetching progress regressed: %+v", snap)
+	}
+
+	// Indexing phase may set final deduplicated count and partial percent (including -1 when unknown).
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		SpansFetched: 22871,
+		TotalSpans:   33736,
+		Percent:      67,
+	})
+	srv.loadMu.RLock()
+	snap = srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.Phase != "indexing" || snap.SpansFetched != 22871 || snap.TotalSpans != 33736 || snap.Percent != 67 {
+		t.Fatalf("indexing progress mismatch: %+v", snap)
+	}
+
+	srv.updateLoadProgress(ingest.FetchProgress{
+		Phase:        "indexing",
+		SpansFetched: 22871,
+		Percent:      -1,
+	})
+	srv.loadMu.RLock()
+	snap = srv.loadProg
+	srv.loadMu.RUnlock()
+	if snap.Percent != -1 {
+		t.Fatalf("expected indeterminate indexing percent=-1, got %d", snap.Percent)
+	}
+}
+
+type stubPartialModeConnector struct {
+	headers       []model.SpanHeader
+	partial       bool
+	expectedTotal int
+	onFetch       func(ctx context.Context, traceID string)
+}
+
+func (s *stubPartialModeConnector) Name() string { return "langfuse" }
+func (s *stubPartialModeConnector) ListTraces(context.Context, ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return nil, nil
+}
+func (s *stubPartialModeConnector) FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	if s.onFetch != nil {
+		s.onFetch(ctx, traceID)
+	}
+	if s.partial {
+		return nil, &ingest.PartialFetchError{
+			Fetched:    len(s.headers),
+			TotalSpans: s.expectedTotal,
+			Headers:    s.headers,
+			Cause:      errors.New("incomplete fetch"),
+		}
+	}
+	return s.headers, nil
+}
+func (s *stubPartialModeConnector) FetchPayload(context.Context, model.PayloadRef) (ingest.RawPayload, error) {
+	return ingest.RawPayload{}, nil
+}
+
+func TestLoadTracePartialUnknownTotalAndClamp(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-unk", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+		{SpanID: "sp-2", TraceID: "tr-unk", Name: "step_2", Kind: model.SpanKindTool, StartTime: now.Add(time.Second), EndTime: now.Add(2 * time.Second), Status: model.SpanStatusOK},
+	}
+
+	conn := &stubPartialModeConnector{headers: hdrs, partial: true, expectedTotal: 0}
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	postLoad := func(traceID string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(loadTraceRequest{TraceID: traceID})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := postLoad("tr-unk")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial unknown-total load code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum model.TraceSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if !sum.Partial || sum.ExpectedSpans != 0 {
+		t.Fatalf("expected partial=true expected_spans=0, got %+v", sum)
+	}
+
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	var prog loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if prog.Phase != "partial" || prog.Percent != -1 {
+		t.Fatalf("expected phase=partial percent=-1 for unknown total, got %+v", prog)
+	}
+
+	// Even when fetched == expectedTotal on a partial error, percent must clamp to 99 (never 100).
+	if got := partialLoadPercent(2, 2); got != 99 {
+		t.Fatalf("partialLoadPercent(2, 2) = %d, want 99", got)
+	}
+	if got := partialLoadPercent(1, 1000); got != 1 {
+		t.Fatalf("partialLoadPercent(1, 1000) = %d, want 1", got)
+	}
+	if got := partialLoadPercent(5, 0); got != -1 {
+		t.Fatalf("partialLoadPercent(5, 0) = %d, want -1", got)
+	}
+}
+
+func TestHandleLoadTraceSerializesConcurrentLoads(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-ser", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+
+	conn := &stubPartialModeConnector{
+		headers: hdrs,
+		onFetch: func(_ context.Context, _ string) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if callNum.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+		},
+	}
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	doLoad := func() int {
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-ser"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codes[0] = doLoad()
+	}()
+
+	<-firstEntered
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codes[1] = doLoad()
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+
+	if codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+		t.Fatalf("expected both serialized loads to succeed, got codes=%v", codes)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent FetchHeaders = %d, want 1", got)
+	}
+}
+
+func TestHandleLoadTraceCanceledQueuedLoadPreservesDoneProgress(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-done", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var fetchCalls atomic.Int32
+	conn := &stubPartialModeConnector{
+		headers: hdrs,
+		onFetch: func(_ context.Context, _ string) {
+			if fetchCalls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+		},
+	}
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	firstCode := 0
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-done"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		firstCode = rec.Code
+	}()
+
+	<-firstEntered
+
+	queuedCtx, cancelQueued := context.WithCancel(context.Background())
+	queuedCode := 0
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-queued"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b)).WithContext(queuedCtx)
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		queuedCode = rec.Code
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelQueued()
+	close(releaseFirst)
+	wg.Wait()
+
+	if firstCode != http.StatusOK {
+		t.Fatalf("first load status = %d, want 200", firstCode)
+	}
+	if queuedCode == http.StatusOK {
+		t.Fatalf("canceled queued load unexpectedly returned 200")
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("FetchHeaders calls = %d, want 1", got)
+	}
+
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	var prog loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if prog.Phase != "done" || prog.Percent != 100 || prog.TraceID != "tr-done" {
+		t.Fatalf("canceled queued load clobbered done progress: %+v", prog)
 	}
 }

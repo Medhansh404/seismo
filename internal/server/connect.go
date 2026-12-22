@@ -329,6 +329,14 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 	}
 
+	// Serialize trace loads so concurrent requests cannot collide on .part checkpoints or progress state.
+	s.loadOpMu.Lock()
+	defer s.loadOpMu.Unlock()
+	if ctx.Err() != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "trace load canceled")
+		return
+	}
+
 	s.startLoadProgress(traceID, conn.Name())
 	loadDonePhase := "error"
 	loadDonePct := 0
@@ -367,11 +375,15 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	})
 	headers, err := conn.FetchHeaders(progCtx, traceID)
 	isPartial := false
+	expectedSpans := 0
 	if err != nil {
 		var partial *ingest.PartialFetchError
 		if errors.As(err, &partial) && len(partial.Headers) > 0 {
 			headers = partial.Headers
 			isPartial = true
+			if partial.TotalSpans > 0 {
+				expectedSpans = partial.TotalSpans
+			}
 		} else {
 			if ctx.Err() != nil {
 				loadDonePhase = "canceled"
@@ -383,14 +395,26 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	indexTotal := len(headers)
+	indexPct := 95
+	indexMsg := fmt.Sprintf("Indexing %d spans…", len(headers))
+	if isPartial {
+		indexTotal = expectedSpans
+		indexPct = partialLoadPercent(len(headers), expectedSpans)
+		if expectedSpans > 0 {
+			indexMsg = fmt.Sprintf("Indexing %d of %d spans (partial)…", len(headers), expectedSpans)
+		} else {
+			indexMsg = fmt.Sprintf("Indexing %d partial spans…", len(headers))
+		}
+	}
 	s.updateLoadProgress(ingest.FetchProgress{
 		Phase:        "indexing",
 		TraceID:      traceID,
 		Backend:      conn.Name(),
 		SpansFetched: len(headers),
-		TotalSpans:   len(headers),
-		Percent:      95,
-		Message:      fmt.Sprintf("Indexing %d spans…", len(headers)),
+		TotalSpans:   indexTotal,
+		Percent:      indexPct,
+		Message:      indexMsg,
 	})
 	tr, err := profiler.NewTrace(traceID, conn.Name(), headers)
 	if err != nil {
@@ -403,6 +427,8 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	s.trace = tr
 	s.traceFile = ""
 	s.traceID = traceID
+	s.tracePartial = isPartial
+	s.traceExpectedSpans = expectedSpans
 	s.traceRev++
 	s.cachedProfile = nil
 	s.cachedProfileRev = 0
@@ -417,9 +443,14 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	summary := profiler.Triage(tr, s.profilerConfig())
 	if isPartial {
 		summary.Partial = true
+		summary.ExpectedSpans = expectedSpans
 		loadDonePhase = "partial"
-		loadDonePct = 100
-		loadDoneMsg = fmt.Sprintf("Loaded %d partial spans (checkpointed)", len(headers))
+		loadDonePct = partialLoadPercent(len(headers), expectedSpans)
+		if expectedSpans > 0 {
+			loadDoneMsg = fmt.Sprintf("Loaded %d of %d spans (partial, checkpointed)", len(headers), expectedSpans)
+		} else {
+			loadDoneMsg = fmt.Sprintf("Loaded %d partial spans (checkpointed)", len(headers))
+		}
 	} else {
 		loadDonePhase = "done"
 		loadDonePct = 100
@@ -458,6 +489,23 @@ func (s *Server) startLoadProgress(traceID, backend string) {
 	s.loadMu.Unlock()
 }
 
+func partialLoadPercent(fetched, total int) int {
+	if total <= 0 {
+		return -1
+	}
+	if fetched <= 0 {
+		return 1
+	}
+	pct := (fetched * 100) / total
+	if pct < 1 {
+		return 1
+	}
+	if pct >= 100 {
+		return 99
+	}
+	return pct
+}
+
 func (s *Server) updateLoadProgress(p ingest.FetchProgress) {
 	s.loadMu.Lock()
 	if !s.loadProg.Active {
@@ -467,6 +515,7 @@ func (s *Server) updateLoadProgress(p ingest.FetchProgress) {
 	if p.Phase != "" {
 		s.loadProg.Phase = p.Phase
 	}
+	fetching := s.loadProg.Phase == "fetching"
 	if p.TraceID != "" {
 		s.loadProg.TraceID = p.TraceID
 	}
@@ -474,19 +523,31 @@ func (s *Server) updateLoadProgress(p ingest.FetchProgress) {
 		s.loadProg.Backend = p.Backend
 	}
 	if p.SpansFetched > 0 {
-		s.loadProg.SpansFetched = p.SpansFetched
+		if !fetching || p.SpansFetched > s.loadProg.SpansFetched {
+			s.loadProg.SpansFetched = p.SpansFetched
+		}
 	}
 	if p.TotalSpans > 0 {
-		s.loadProg.TotalSpans = p.TotalSpans
+		if !fetching || p.TotalSpans > s.loadProg.TotalSpans {
+			s.loadProg.TotalSpans = p.TotalSpans
+		}
 	}
 	if p.PagesFetched > 0 {
-		s.loadProg.PagesFetched = p.PagesFetched
+		if !fetching || p.PagesFetched > s.loadProg.PagesFetched {
+			s.loadProg.PagesFetched = p.PagesFetched
+		}
 	}
 	if p.TotalPages > 0 {
-		s.loadProg.TotalPages = p.TotalPages
+		if !fetching || p.TotalPages > s.loadProg.TotalPages {
+			s.loadProg.TotalPages = p.TotalPages
+		}
 	}
 	if p.Percent >= 0 {
-		s.loadProg.Percent = p.Percent
+		if !fetching || p.Percent > s.loadProg.Percent {
+			s.loadProg.Percent = p.Percent
+		}
+	} else if !fetching && p.Phase == "indexing" {
+		s.loadProg.Percent = -1
 	}
 	if p.PageSize > 0 {
 		s.loadProg.PageSize = p.PageSize
@@ -510,9 +571,7 @@ func (s *Server) finishLoadProgress(phase string, pct int, msg string) {
 	s.loadMu.Lock()
 	s.loadProg.Active = false
 	s.loadProg.Phase = phase
-	if pct >= 0 {
-		s.loadProg.Percent = pct
-	}
+	s.loadProg.Percent = pct
 	if msg != "" {
 		s.loadProg.Message = msg
 	}

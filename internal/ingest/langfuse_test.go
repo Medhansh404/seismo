@@ -42,6 +42,71 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	var pages []string
 	var v2Probes int
 
+	allObs := make([]map[string]any, 0, 102)
+	allObs = append(allObs,
+		map[string]any{
+			"id":                  "obs-llm",
+			"traceId":             "tr-1",
+			"type":                "GENERATION",
+			"name":                "chat-completion",
+			"model":               "gpt-4o",
+			"startTime":           "2026-01-02T10:00:00Z",
+			"completionStartTime": "2026-01-02T10:00:00.250Z",
+			"endTime":             "2026-01-02T10:00:01.500Z",
+			"calculatedTotalCost": 0.015,
+			"usageDetails": map[string]any{
+				"input":            1000,
+				"output":           200,
+				"input_cache_read": 400,
+				"output_reasoning": 50,
+			},
+			"metadata": map[string]any{"provider": "openai"},
+			"input":    map[string]any{"prompt": "SENSITIVE_PROMPT_TEXT"},
+			"output":   map[string]any{"text": "SENSITIVE_OUTPUT_TEXT"},
+		},
+		map[string]any{
+			"id":                  "obs-wf",
+			"traceId":             "tr-1",
+			"parentObservationId": "obs-llm",
+			"type":                "SPAN",
+			"name":                "planner-workflow",
+			"startTime":           "2026-01-02T10:00:01.500Z",
+			"endTime":             "2026-01-02T10:00:02.000Z",
+		},
+	)
+	for i := 0; i < 98; i++ {
+		t0 := time.Date(2026, 1, 2, 10, 0, 1, 600_000_000, time.UTC).Add(time.Duration(i) * time.Millisecond)
+		allObs = append(allObs, map[string]any{
+			"id":        fmt.Sprintf("obs-pad-%03d", i),
+			"traceId":   "tr-1",
+			"type":      "SPAN",
+			"name":      "pad-span",
+			"startTime": t0.Format(time.RFC3339Nano),
+			"endTime":   t0.Add(time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	allObs = append(allObs,
+		map[string]any{
+			"id":                  "obs-tool",
+			"traceId":             "tr-1",
+			"parentObservationId": "obs-wf",
+			"type":                "SPAN",
+			"name":                "search_docs",
+			"startTime":           "2026-01-02T10:00:02.000Z",
+			"endTime":             "2026-01-02T10:00:02.400Z",
+			"level":               "ERROR",
+			"statusMessage":       "timeout after 400ms",
+			"usage":               map[string]any{"input": 50, "output": 10},
+		},
+		map[string]any{
+			"id":        "obs-evt",
+			"traceId":   "tr-1",
+			"type":      "EVENT",
+			"name":      "checkpoint",
+			"startTime": "2026-01-02T10:00:02.500Z",
+		},
+	)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		methods = append(methods, r.Method)
@@ -92,67 +157,12 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 			mu.Lock()
 			pages = append(pages, page)
 			mu.Unlock()
-			if page == "1" {
-				_, _ = w.Write([]byte(`{
-					"data": [
-						{
-							"id": "obs-llm",
-							"traceId": "tr-1",
-							"type": "GENERATION",
-							"name": "chat-completion",
-							"model": "gpt-4o",
-							"startTime": "2026-01-02T10:00:00Z",
-							"completionStartTime": "2026-01-02T10:00:00.250Z",
-							"endTime": "2026-01-02T10:00:01.500Z",
-							"calculatedTotalCost": 0.015,
-							"usageDetails": {
-								"input": 1000,
-								"output": 200,
-								"input_cache_read": 400,
-								"output_reasoning": 50
-							},
-							"metadata": {"provider": "openai"},
-							"input": {"prompt": "SENSITIVE_PROMPT_TEXT"},
-							"output": {"text": "SENSITIVE_OUTPUT_TEXT"}
-						},
-						{
-							"id": "obs-wf",
-							"traceId": "tr-1",
-							"parentObservationId": "obs-llm",
-							"type": "SPAN",
-							"name": "planner-workflow",
-							"startTime": "2026-01-02T10:00:01.500Z",
-							"endTime": "2026-01-02T10:00:02.000Z"
-						}
-					],
-					"meta": {"page": 1, "limit": 100, "totalItems": 4, "totalPages": 2}
-				}`))
-				return
+			pageNum, _ := strconv.Atoi(page)
+			limitNum, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if limitNum <= 0 {
+				limitNum = lfPageLimit
 			}
-			_, _ = w.Write([]byte(`{
-				"data": [
-					{
-						"id": "obs-tool",
-						"traceId": "tr-1",
-						"parentObservationId": "obs-wf",
-						"type": "SPAN",
-						"name": "search_docs",
-						"startTime": "2026-01-02T10:00:02.000Z",
-						"endTime": "2026-01-02T10:00:02.400Z",
-						"level": "ERROR",
-						"statusMessage": "timeout after 400ms",
-						"usage": {"input": 50, "output": 10}
-					},
-					{
-						"id": "obs-evt",
-						"traceId": "tr-1",
-						"type": "EVENT",
-						"name": "checkpoint",
-						"startTime": "2026-01-02T10:00:02.500Z"
-					}
-				],
-				"meta": {"page": 2, "limit": 100, "totalItems": 4, "totalPages": 2}
-			}`))
+			writeV1PagedSlice(w, allObs, pageNum, limitNum, len(allObs))
 		case "/api/public/observations/obs-llm":
 			_, _ = w.Write([]byte(`{
 				"id": "obs-llm",
@@ -203,8 +213,8 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	if len(gotPages) != 2 || gotPages[0] != "1" || gotPages[1] != "2" {
 		t.Fatalf("expected pagination across pages 1 and 2, got %v", gotPages)
 	}
-	if len(headers) != 4 {
-		t.Fatalf("expected 4 headers, got %d", len(headers))
+	if len(headers) != 102 {
+		t.Fatalf("expected 102 headers, got %d", len(headers))
 	}
 
 	for _, h := range headers {
@@ -237,14 +247,14 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	if headers[1].Kind != model.SpanKindWorkflow {
 		t.Fatalf("expected workflow kind, got %s", headers[1].Kind)
 	}
-	if headers[2].Kind != model.SpanKindTool || headers[2].Status != model.SpanStatusError || headers[2].ErrorSignature != "timeout after 400ms" {
-		t.Fatalf("unexpected tool error header: %+v", headers[2])
+	if headers[100].Kind != model.SpanKindTool || headers[100].Status != model.SpanStatusError || headers[100].ErrorSignature != "timeout after 400ms" {
+		t.Fatalf("unexpected tool error header: %+v", headers[100])
 	}
-	if headers[2].Tokens.Input != 50 || headers[2].Tokens.Output != 10 {
-		t.Fatalf("expected fallback usage tokens, got %+v", headers[2].Tokens)
+	if headers[100].Tokens.Input != 50 || headers[100].Tokens.Output != 10 {
+		t.Fatalf("expected fallback usage tokens, got %+v", headers[100].Tokens)
 	}
-	if headers[3].Kind != model.SpanKindUnknown {
-		t.Fatalf("expected unknown kind for EVENT, got %s", headers[3].Kind)
+	if headers[101].Kind != model.SpanKindUnknown {
+		t.Fatalf("expected unknown kind for EVENT, got %s", headers[101].Kind)
 	}
 
 	payload, err := conn.FetchPayload(ctx, llm.Payload)
@@ -263,8 +273,8 @@ func TestLangfuseConnectorListFetchAndPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second FetchHeaders: %v", err)
 	}
-	if len(headers2) != 4 {
-		t.Fatalf("expected 4 headers on second FetchHeaders, got %d", len(headers2))
+	if len(headers2) != 102 {
+		t.Fatalf("expected 102 headers on second FetchHeaders, got %d", len(headers2))
 	}
 	mu.Lock()
 	gotProbes = v2Probes
@@ -644,7 +654,12 @@ func TestLangfuseConnectorLargePageAndExplicitSizeError(t *testing.T) {
 
 func TestLangfuseConnectorConcurrentPaginationAndCancel(t *testing.T) {
 	pub, sec := lfTestKeys()
-	const totalPages = 12
+	const (
+		totalSpans = 1200
+		totalPages = 12
+	)
+	all12 := makeV1MockObs(totalSpans, "tr-12", 0, 0)
+	allCancel := makeV1MockObs(totalSpans, "tr-cancel", 0, 0)
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
 	var retried429 atomic.Bool
@@ -660,6 +675,10 @@ func TestLangfuseConnectorConcurrentPaginationAndCancel(t *testing.T) {
 			return
 		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = lfPageLimit
+		}
 		traceID := r.URL.Query().Get("traceId")
 
 		// Exercise bounded 429 retry once on page 2.
@@ -691,8 +710,11 @@ func TestLangfuseConnectorConcurrentPaginationAndCancel(t *testing.T) {
 		if page > 1 {
 			time.Sleep(time.Duration(totalPages-page+1) * 2 * time.Millisecond)
 		}
-		fmt.Fprintf(w, `{"data":[{"id":"p-%02d","traceId":"%s","type":"TOOL","name":"step-%02d","startTime":"2026-01-02T10:%02d:00Z","endTime":"2026-01-02T10:%02d:01Z"}],"meta":{"page":%d,"limit":100,"totalItems":%d,"totalPages":%d}}`,
-			page, traceID, page, page, page, page, totalPages, totalPages)
+		dataset := all12
+		if traceID == "tr-cancel" {
+			dataset = allCancel
+		}
+		writeV1PagedSlice(w, dataset, page, limit, totalSpans)
 	}))
 	defer srv.Close()
 
@@ -710,11 +732,11 @@ func TestLangfuseConnectorConcurrentPaginationAndCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchHeaders 12 pages: %v", err)
 	}
-	if len(headers) != totalPages {
-		t.Fatalf("expected %d headers, got %d", totalPages, len(headers))
+	if len(headers) != totalSpans {
+		t.Fatalf("expected %d headers, got %d", totalSpans, len(headers))
 	}
-	for i := 0; i < totalPages; i++ {
-		wantID := fmt.Sprintf("p-%02d", i+1)
+	for i := 0; i < totalSpans; i++ {
+		wantID := fmt.Sprintf("sp-%05d", i)
 		if headers[i].SpanID != wantID {
 			t.Fatalf("out-of-order header at index %d: want %s, got %s", i, wantID, headers[i].SpanID)
 		}

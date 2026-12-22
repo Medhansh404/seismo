@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1021,5 +1022,66 @@ func TestIngestPullFastTriageLangfuseCH(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "tr-fast-1") {
 		t.Fatalf("expected trace id in fast triage output, got %q", stdout.String())
+	}
+}
+
+func TestIngestPullPartialFetchNonZeroExitAndNoCache(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmpHome, "cache"))
+	t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-"+strings.Repeat("x", 16))
+	t.Setenv("LANGFUSE_SECRET_KEY", "sk-lf-"+strings.Repeat("y", 16))
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		// Claim totalItems=30 on a single page but return only 20 unique spans -> permanent hole.
+		data := make([]map[string]any, 20)
+		for i := 0; i < 20; i++ {
+			data[i] = map[string]any{
+				"id":        fmt.Sprintf("sp-%02d", i),
+				"traceId":   "tr-partial-cli",
+				"type":      "TOOL",
+				"name":      "op",
+				"startTime": fmt.Sprintf("2026-03-10T10:00:%02dZ", i),
+				"endTime":   fmt.Sprintf("2026-03-10T10:00:%02dZ", i+1),
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": data,
+			"meta": map[string]any{"page": 1, "limit": 100, "totalItems": 30, "totalPages": 1},
+		})
+	}))
+	defer mock.Close()
+
+	for _, extra := range [][]string{{"--triage"}, {"--refresh"}} {
+		var stdout, stderr bytes.Buffer
+		args := append([]string{
+			"ingest", "pull",
+			"--backend", "langfuse",
+			"--url", mock.URL,
+			"--trace", "tr-partial-cli",
+		}, extra...)
+		code := Run(args, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("args=%v exit=%d want 1 (stdout=%q stderr=%q)", args, code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("args=%v expected empty stdout on partial error, got %q", args, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "Partial/incomplete fetch: 20 / 30 spans") {
+			t.Fatalf("args=%v stderr missing partial summary: %q", args, stderr.String())
+		}
+	}
+
+	var lsOut, lsErr bytes.Buffer
+	if code := Run([]string{"cache", "ls"}, &lsOut, &lsErr); code != 0 {
+		t.Fatalf("cache ls exit=%d stderr=%q", code, lsErr.String())
+	}
+	if !strings.Contains(lsOut.String(), "Cache is empty.") {
+		t.Fatalf("partial fetch must not populate cache, cache ls=%q", lsOut.String())
 	}
 }

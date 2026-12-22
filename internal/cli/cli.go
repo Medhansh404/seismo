@@ -689,9 +689,16 @@ func runIngestPull(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 			if partial.TotalSpans > 0 {
-				fmt.Fprintf(stderr, "Partial fetch: %d / %d spans checkpointed — re-run to resume.\n", len(partial.Headers), partial.TotalSpans)
+				pct := (len(partial.Headers) * 100) / partial.TotalSpans
+				if pct < 1 {
+					pct = 1
+				}
+				if pct > 99 {
+					pct = 99
+				}
+				fmt.Fprintf(stderr, "Partial/incomplete fetch: %d / %d spans (%d%%) checkpointed — re-run to resume.\n", len(partial.Headers), partial.TotalSpans, pct)
 			} else {
-				fmt.Fprintf(stderr, "Partial fetch: %d spans checkpointed — re-run to resume.\n", len(partial.Headers))
+				fmt.Fprintf(stderr, "Partial/incomplete fetch: %d spans checkpointed — re-run to resume.\n", len(partial.Headers))
 			}
 		}
 		fmt.Fprintf(stderr, "seismo ingest pull: %v\n", err)

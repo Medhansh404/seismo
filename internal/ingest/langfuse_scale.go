@@ -39,17 +39,23 @@ type lfAIMD struct {
 	mu          sync.Mutex
 	v2Cur       int
 	v1Cur       int
+	v1Max       int
 	v2Successes int
 	v1Successes int
 	v1Workers   int
+	v1InFlight  int
+	v1Cond      *sync.Cond
 }
 
 func newLFAIMD() *lfAIMD {
-	return &lfAIMD{
+	a := &lfAIMD{
 		v2Cur:     lfV2PageLimit,
 		v1Cur:     lfPageLimit,
+		v1Max:     lfPageLimit,
 		v1Workers: lfMaxConcurrentPages,
 	}
+	a.v1Cond = sync.NewCond(&a.mu)
+	return a
 }
 
 func (a *lfAIMD) v2Limit() int {
@@ -70,6 +76,25 @@ func (a *lfAIMD) v1Concurrency() int {
 	return a.v1Workers
 }
 
+func (a *lfAIMD) setV1Cap(cap int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cap > 0 && cap < a.v1Max {
+		a.v1Max = cap
+		if a.v1Cur > a.v1Max {
+			a.v1Cur = a.v1Max
+		}
+		return true
+	}
+	return false
+}
+
+func (a *lfAIMD) v1Cap() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.v1Max
+}
+
 func (a *lfAIMD) onShrinkV2() (int, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -83,16 +108,60 @@ func (a *lfAIMD) onShrinkV2() (int, bool) {
 	return a.v2Cur, false
 }
 
-func (a *lfAIMD) onShrinkV1() (int, bool) {
+func (a *lfAIMD) acquireV1Slot(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		a.mu.Lock()
+		a.v1Cond.Broadcast()
+		a.mu.Unlock()
+	})
+	defer stop()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		allowed := a.v1Workers
+		if allowed < 1 {
+			allowed = 1
+		}
+		if a.v1InFlight < allowed {
+			a.v1InFlight++
+			return nil
+		}
+		a.v1Cond.Wait()
+	}
+}
+
+func (a *lfAIMD) releaseV1Slot() {
+	a.mu.Lock()
+	if a.v1InFlight > 0 {
+		a.v1InFlight--
+	}
+	a.v1Cond.Broadcast()
+	a.mu.Unlock()
+}
+
+func (a *lfAIMD) onShrinkV1(attemptedLimit int) (int, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.v1Successes = 0
 	a.v1Workers = 1
-	if a.v1Cur <= lfAIMDFloor {
-		a.v1Cur = lfAIMDFloor
+	// Ignore stale in-flight workers whose limit was already superseded by a shrink.
+	if attemptedLimit > 0 && attemptedLimit > a.v1Cur {
+		return a.v1Cur, false
+	}
+	floor := min(lfAIMDFloor, a.v1Max)
+	if a.v1Cur <= floor {
+		a.v1Cur = floor
 		return a.v1Cur, true
 	}
-	a.v1Cur = lfNextLowerRung(a.v1Cur, lfV1Ladder)
+	next := lfNextLowerRung(a.v1Cur, lfV1Ladder)
+	if next < floor {
+		next = floor
+	}
+	a.v1Cur = next
 	return a.v1Cur, false
 }
 
@@ -112,9 +181,13 @@ func (a *lfAIMD) onSuccessV1() {
 	a.v1Successes++
 	if a.v1Successes >= lfAIMDGrowAfterSuccesses {
 		a.v1Successes = 0
-		a.v1Cur = lfGrowLimit(a.v1Cur, lfPageLimit)
+		a.v1Cur = lfNextHigherRung(a.v1Cur, lfV1Ladder)
+		if a.v1Cur > a.v1Max {
+			a.v1Cur = a.v1Max
+		}
 		if a.v1Workers < lfMaxConcurrentPages {
 			a.v1Workers++
+			a.v1Cond.Broadcast()
 		}
 	}
 }
@@ -126,6 +199,18 @@ func lfNextLowerRung(cur int, ladder []int) int {
 		}
 	}
 	return lfAIMDFloor
+}
+
+func lfNextHigherRung(cur int, ladder []int) int {
+	for i := len(ladder) - 1; i >= 0; i-- {
+		if ladder[i] > cur {
+			return ladder[i]
+		}
+	}
+	if len(ladder) > 0 {
+		return ladder[0]
+	}
+	return cur
 }
 
 func lfGrowLimit(cur, max int) int {
@@ -254,20 +339,16 @@ func (c *LangfuseConnector) fetchV2PageAIMD(ctx context.Context, traceID, fields
 	}
 }
 
-func (c *LangfuseConnector) fetchV1PageAIMD(ctx context.Context, traceID string, page int, from, to time.Time) ([]model.SpanHeader, lfPageMeta, int, error) {
-	initialLimit := c.aimd.v1Limit()
-	offset := 0
-	if page > 1 {
-		offset = (page - 1) * initialLimit
-	}
+func (c *LangfuseConnector) fetchV1OffsetAIMD(ctx context.Context, traceID string, offset int, from, to time.Time) ([]model.SpanHeader, lfPageMeta, int, error) {
 	floorFailures := 0
 	for attempt := 0; ; attempt++ {
-		limit := c.aimd.v1Limit()
-		reqPage := page
-		if offset > 0 && limit > 0 {
-			reqPage = offset/limit + 1
+		if err := c.aimd.acquireV1Slot(ctx); err != nil {
+			return nil, lfPageMeta{}, 0, err
 		}
+		limit := c.aimd.v1Limit()
+		reqPage := offset/limit + 1
 		headers, meta, err := c.fetchV1Page(ctx, traceID, reqPage, limit, from, to)
+		c.aimd.releaseV1Slot()
 		if err == nil {
 			c.aimd.onSuccessV1()
 			return headers, meta, limit, nil
@@ -275,7 +356,7 @@ func (c *LangfuseConnector) fetchV1PageAIMD(ctx context.Context, traceID string,
 		if !lfIsShrinkableErr(ctx, err) {
 			return nil, lfPageMeta{}, limit, err
 		}
-		nextLim, wasAtFloor := c.aimd.onShrinkV1()
+		nextLim, wasAtFloor := c.aimd.onShrinkV1(limit)
 		ReportProgress(ctx, FetchProgress{
 			Phase:    "fetching",
 			TraceID:  traceID,
@@ -296,81 +377,120 @@ func (c *LangfuseConnector) fetchV1PageAIMD(ctx context.Context, traceID string,
 	}
 }
 
-func (c *LangfuseConnector) fetchV1Sequential(ctx context.Context, traceID string, prefix []model.SpanHeader, startPage, totalPages, totalSpans, pageLimit int, from, to time.Time, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
-	headers := prefix
-	if pageLimit <= 0 {
-		pageLimit = c.aimd.v1Limit()
+func (c *LangfuseConnector) fetchV1Chunk(ctx context.Context, traceID string, startOff, endOff, initialPos int, isLastUnknownTotal bool, from, to time.Time, onSubPage func([]model.SpanHeader, lfPageMeta, int)) ([]model.SpanHeader, lfPageMeta, int, error) {
+	pos := initialPos
+	if pos < startOff {
+		pos = startOff
 	}
-	needDedup := len(prefix) > 0 || !from.IsZero() || !to.IsZero()
-	startedAt := time.Now()
-	pagesThisRun := 0
-
-	for page := startPage; ; {
-		if totalPages > 0 && page > totalPages {
-			break
-		}
-		curLimit := c.aimd.v1Limit()
-		if curLimit != pageLimit && curLimit > 0 {
-			page = len(headers)/curLimit + 1
-			pageLimit = curLimit
-			needDedup = true
-		}
-		pageHeaders, meta, usedLimit, err := c.fetchV1PageAIMD(ctx, traceID, page, from, to)
+	var chunkHeaders []model.SpanHeader
+	var lastMeta lfPageMeta
+	var lastLimit int
+	for pos < endOff {
+		hdrs, meta, usedLimit, err := c.fetchV1OffsetAIMD(ctx, traceID, pos, from, to)
 		if err != nil {
-			out := headers
-			if needDedup {
-				out = lfDedupeHeaders(out)
-			}
-			return nil, lfWrapPartial(out, totalSpans, err)
+			return chunkHeaders, lastMeta, lastLimit, err
 		}
-		if usedLimit != pageLimit {
-			pageLimit = usedLimit
-			needDedup = true
+		reqPage := pos/usedLimit + 1
+		pageStart := (reqPage - 1) * usedLimit
+		pageEnd := reqPage * usedLimit
+		discoveredCap := 0
+		if meta.Limit > 0 && meta.Limit < usedLimit {
+			discoveredCap = meta.Limit
+		} else if len(hdrs) > 0 && len(hdrs) < usedLimit && (meta.TotalPages > reqPage || (meta.TotalItems > 0 && pageStart+len(hdrs) < endOff && pageStart+len(hdrs) < meta.TotalItems)) {
+			discoveredCap = len(hdrs)
 		}
-		headers = append(headers, pageHeaders...)
-		pagesThisRun++
-		if meta.TotalPages > 0 {
-			totalPages = meta.TotalPages
-		}
-		if meta.TotalItems > 0 {
-			totalSpans = meta.TotalItems
-		}
-		etaSec := 0
-		if rem := totalPages - page; rem > 0 && pagesThisRun > 0 {
-			elapsed := time.Since(startedAt).Seconds()
-			if elapsed > 0 {
-				etaSec = int((elapsed / float64(pagesThisRun)) * float64(rem))
+		if discoveredCap > 0 {
+			if c.aimd.setV1Cap(discoveredCap) || usedLimit > c.aimd.v1Cap() {
+				continue
 			}
 		}
-		ReportProgress(ctx, lfV1Progress(traceID, page, totalPages, len(headers), totalSpans, usedLimit, etaSec))
-		nextPage := page + 1
-		if ckpt != nil {
-			state := lfCheckpoint{
-				Mode:       "v1",
-				NextPage:   nextPage,
-				TotalPages: totalPages,
-				TotalSpans: totalSpans,
-				PageSize:   usedLimit,
-				Count:      len(headers),
-			}
-			if err := ckpt.appendPage(pageHeaders, state); err != nil {
-				return nil, lfWrapPartial(headers, totalSpans, err)
-			}
+		lastMeta = meta
+		lastLimit = usedLimit
+		chunkHeaders = append(chunkHeaders, hdrs...)
+		if onSubPage != nil {
+			onSubPage(hdrs, meta, usedLimit)
 		}
-		if len(pageHeaders) == 0 {
-			break
-		}
-		if totalPages > 0 {
-			if page >= totalPages {
+		if len(hdrs) == 0 {
+			if isLastUnknownTotal {
 				break
 			}
-		} else if len(pageHeaders) < usedLimit {
+			return chunkHeaders, lastMeta, lastLimit, fmt.Errorf("langfuse v1 early EOF at offset %d (expected through %d)", pos, endOff)
+		}
+		actualEnd := pageStart + len(hdrs)
+		if len(hdrs) < usedLimit {
+			if isLastUnknownTotal {
+				break
+			}
+			if actualEnd < endOff {
+				return chunkHeaders, lastMeta, lastLimit, fmt.Errorf("langfuse v1 short page at offset %d: got %d rows for limit %d (expected through %d)", pos, len(hdrs), usedLimit, endOff)
+			}
+		}
+		pos = pageEnd
+	}
+	return chunkHeaders, lastMeta, lastLimit, nil
+}
+
+func (c *LangfuseConnector) fetchV1UnknownTotal(ctx context.Context, traceID string, prefix []model.SpanHeader, startPos int, from, to time.Time, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
+	headers := append([]model.SpanHeader(nil), prefix...)
+	seenIDs := make(map[string]struct{}, len(headers))
+	unkeyed := 0
+	for _, h := range headers {
+		if h.SpanID == "" {
+			unkeyed++
+		} else {
+			seenIDs[h.SpanID] = struct{}{}
+		}
+	}
+	pos := startPos
+	pagesFetched := 1
+	maxObservedTotal := 0
+
+	for {
+		pageHeaders, meta, usedLimit, err := c.fetchV1OffsetAIMD(ctx, traceID, pos, from, to)
+		if err != nil {
+			out := lfDedupeHeaders(headers)
+			return nil, lfWrapPartial(out, maxObservedTotal, err)
+		}
+		headers = append(headers, pageHeaders...)
+		for _, h := range pageHeaders {
+			if h.SpanID == "" {
+				unkeyed++
+			} else {
+				seenIDs[h.SpanID] = struct{}{}
+			}
+		}
+		pagesFetched++
+		if meta.TotalItems > maxObservedTotal {
+			maxObservedTotal = meta.TotalItems
+		}
+		uniqueCount := len(seenIDs) + unkeyed
+		ReportProgress(ctx, lfV1Progress(traceID, pagesFetched, 0, uniqueCount, maxObservedTotal, usedLimit, 0))
+		if ckpt != nil && len(pageHeaders) > 0 {
+			state := lfCheckpoint{
+				Mode:       "v1",
+				TotalSpans: maxObservedTotal,
+				PageSize:   usedLimit,
+				ChunkSize:  lfPageLimit,
+				Count:      uniqueCount,
+			}
+			if err := ckpt.appendPage(pageHeaders, state); err != nil {
+				return nil, lfWrapPartial(lfDedupeHeaders(headers), maxObservedTotal, err)
+			}
+		}
+		if len(pageHeaders) == 0 || len(pageHeaders) < usedLimit {
 			break
 		}
-		page = nextPage
+		reqPage := pos/usedLimit + 1
+		pos = reqPage * usedLimit
 	}
-	if needDedup {
-		headers = lfDedupeHeaders(headers)
+	headers = lfDedupeHeaders(headers)
+	if from.IsZero() && to.IsZero() && maxObservedTotal > 0 && len(headers) < maxObservedTotal {
+		return nil, &PartialFetchError{
+			Fetched:    len(headers),
+			TotalSpans: maxObservedTotal,
+			Headers:    headers,
+			Cause:      fmt.Errorf("langfuse v1 incomplete fetch: got %d of %d unique spans", len(headers), maxObservedTotal),
+		}
 	}
 	return headers, nil
 }
@@ -435,20 +555,7 @@ func (c *LangfuseConnector) FetchHeadersWindow(ctx context.Context, traceID stri
 }
 
 func (c *LangfuseConnector) fetchV1WindowPages(ctx context.Context, traceID string, from, to time.Time) ([]model.SpanHeader, error) {
-	page1, meta, usedLimit, err := c.fetchV1PageAIMD(ctx, traceID, 1, from, to)
-	if err != nil {
-		return nil, err
-	}
-	if len(page1) == 0 || meta.TotalPages == 1 {
-		return page1, nil
-	}
-	if c.aimd.v1Concurrency() <= 1 || meta.TotalPages <= 0 {
-		if meta.TotalPages <= 0 && len(page1) < usedLimit {
-			return page1, nil
-		}
-		return c.fetchV1Sequential(ctx, traceID, page1, 2, meta.TotalPages, meta.TotalItems, usedLimit, from, to, nil)
-	}
-	return c.fetchV1RemainingPages(ctx, traceID, page1, meta.TotalPages, meta.TotalItems, usedLimit, from, to, map[int]struct{}{1: {}}, nil)
+	return c.fetchV1WithOptions(ctx, traceID, nil, nil, from, to, nil)
 }
 
 // EstimateFetch probes trace size and API mode with a lightweight 1-row request.
@@ -523,6 +630,7 @@ type lfCheckpoint struct {
 	TotalPages     int    `json:"total_pages,omitempty"`
 	TotalSpans     int    `json:"total_spans,omitempty"`
 	PageSize       int    `json:"page_size,omitempty"`
+	ChunkSize      int    `json:"chunk_size,omitempty"`
 	Count          int    `json:"count"`
 	Fields         string `json:"fields,omitempty"`
 	CompletedPages []int  `json:"completed_pages,omitempty"`

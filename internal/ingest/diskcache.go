@@ -242,10 +242,16 @@ func ListCacheEntries(dir string) ([]CacheEntryInfo, error) {
 			continue
 		}
 		key := strings.TrimSuffix(name, metaFileSuffix)
-		size := metaInfo.Size()
-		if dataInfo, err := lstatRegularFile(filepath.Join(resolved, key+dataFileSuffix)); err == nil {
-			size += dataInfo.Size()
+		dataPath := filepath.Join(resolved, key+dataFileSuffix)
+		dataInfo, err := lstatRegularFile(dataPath)
+		if err != nil {
+			continue
 		}
+		headers, err := readGzipJSONL(dataPath)
+		if err != nil || len(headers) != meta.SpanCount {
+			continue
+		}
+		size := metaInfo.Size() + dataInfo.Size()
 		entries = append(entries, CacheEntryInfo{
 			Key:       key,
 			Backend:   meta.Backend,
@@ -354,7 +360,7 @@ func (c *CachedConnector) readEntry(key, traceID string) ([]model.SpanHeader, bo
 	}
 
 	headers, err := readGzipJSONL(dataPath)
-	if err != nil {
+	if err != nil || len(headers) != meta.SpanCount {
 		return nil, false, nil
 	}
 

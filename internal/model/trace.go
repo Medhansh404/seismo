@@ -224,4 +224,5 @@ type TraceSummary struct {
 	Anomalies      []AnomalyBookmark `json:"anomalies,omitempty"`
 	Approximate    bool              `json:"approximate,omitempty"`
 	Partial        bool              `json:"partial,omitempty"`
+	ExpectedSpans  int               `json:"expected_spans,omitempty"`
 }

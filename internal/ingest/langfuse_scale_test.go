@@ -1629,3 +1629,88 @@ func TestLangfuseV1ServerLimitCapWithAIMDShrink(t *testing.T) {
 		t.Fatalf("expected AIMD to shrink below 50, saw effective limits %v", seenEffectiveLimits)
 	}
 }
+
+func TestLangfuseV1MidFetchCapDiscoveryAfterPage1Shrink(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalSpans = 600
+	all := makeV1MockObs(totalSpans, "tr-mid-cap", 0, 0)
+
+	var shrankPage1 atomic.Bool
+	var mu sync.Mutex
+	var seenReqLimits []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		reqLimit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		mu.Lock()
+		seenReqLimits = append(seenReqLimits, reqLimit)
+		mu.Unlock()
+
+		// Force a single 504 on page 1 so page 1 succeeds at limit=50 == server cap.
+		if page == 1 && reqLimit == 100 && shrankPage1.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504 page 1"))
+			return
+		}
+		limit := reqLimit
+		if limit <= 0 || limit > 50 {
+			limit = 50
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-mid-cap")
+	if err != nil {
+		t.Fatalf("FetchHeaders mid-fetch cap discovery: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans, want %d", len(headers), totalSpans)
+	}
+
+	seen := make(map[string]int, len(headers))
+	for _, h := range headers {
+		seen[h.SpanID]++
+	}
+	if len(seen) != totalSpans {
+		t.Fatalf("got %d unique spans, want %d", len(seen), totalSpans)
+	}
+	for i := 0; i < totalSpans; i++ {
+		id := fmt.Sprintf("sp-%05d", i)
+		if seen[id] != 1 {
+			t.Fatalf("span %s count=%d, want 1", id, seen[id])
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	saw50 := false
+	sawRegrow100 := false
+	for _, lim := range seenReqLimits {
+		if lim == 50 {
+			saw50 = true
+		} else if saw50 && lim == 100 {
+			sawRegrow100 = true
+			break
+		}
+	}
+	if !sawRegrow100 {
+		t.Fatalf("expected AIMD to regrow to 100 after page-1 shrink, saw reqLimits=%v", seenReqLimits)
+	}
+}

@@ -1243,11 +1243,11 @@ func TestLangfuseV1DynamicConcurrencyDropAndRegrowth(t *testing.T) {
 	}
 }
 
-func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
+func TestLangfuseV1CheckpointResumeAcrossShrinks(t *testing.T) {
 	pub, sec := lfTestKeys()
 	ckptDir := filepath.Join(t.TempDir(), "ckpt")
 	const totalSpans = 400
-	all := makeV1MockObs(totalSpans, "tr-ckpt-v2", 0, 0)
+	all := makeV1MockObs(totalSpans, "tr-ckpt-shrink", 0, 0)
 
 	var failChunk3 atomic.Bool
 	failChunk3.Store(true)
@@ -1282,19 +1282,9 @@ func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Seed a legacy v1 checkpoint (Version=0) with only 1 span and all pages marked done.
-	store, err := newLFCheckpointStore(ckptDir, srv.URL, "tr-ckpt-v2")
+	store, err := newLFCheckpointStore(ckptDir, srv.URL, "tr-ckpt-shrink")
 	if err != nil {
 		t.Fatalf("newLFCheckpointStore: %v", err)
-	}
-	if err := store.appendPage([]model.SpanHeader{{SpanID: "stale-v1", TraceID: "tr-ckpt-v2"}}, lfCheckpoint{
-		Version:        0,
-		Mode:           "v1",
-		TotalPages:     4,
-		TotalSpans:     400,
-		CompletedPages: []int{1, 2, 3, 4},
-	}); err != nil {
-		t.Fatalf("seed legacy ckpt: %v", err)
 	}
 
 	conn, err := NewLangfuseConnector(LangfuseConfig{
@@ -1309,8 +1299,8 @@ func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
 	}
 	conn.sleepFn = lfNoSleep
 
-	// First run must discard legacy v1 checkpoint, hit 504 on chunk 2, fail on chunk 3, and save v2 checkpoint.
-	_, err = conn.FetchHeaders(context.Background(), "tr-ckpt-v2")
+	// First run hits 504 on chunk 2, fails on chunk 3, and saves checkpoint.
+	_, err = conn.FetchHeaders(context.Background(), "tr-ckpt-shrink")
 	var partial *PartialFetchError
 	if !errors.As(err, &partial) {
 		t.Fatalf("expected *PartialFetchError, got %v", err)
@@ -1318,19 +1308,14 @@ func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
 	if partial.TotalSpans != totalSpans || partial.Fetched == 0 {
 		t.Fatalf("unexpected partial metadata: fetched=%d total=%d", partial.Fetched, partial.TotalSpans)
 	}
-	for _, h := range partial.Headers {
-		if h.SpanID == "stale-v1" {
-			t.Fatal("legacy v1 checkpoint span leaked into v2 fetch")
-		}
-	}
 
-	// Verify on-disk checkpoint has Version=2 and ChunkSize=100.
+	// Verify on-disk checkpoint records ChunkSize=100.
 	_, savedCkpt, err := store.load()
 	if err != nil || savedCkpt == nil {
-		t.Fatalf("load v2 checkpoint: ckpt=%v err=%v", savedCkpt, err)
+		t.Fatalf("load checkpoint: ckpt=%v err=%v", savedCkpt, err)
 	}
-	if savedCkpt.Version != lfCheckpointVersion || savedCkpt.ChunkSize != lfPageLimit {
-		t.Fatalf("expected v2 checkpoint with chunkSize=%d, got %+v", lfPageLimit, savedCkpt)
+	if savedCkpt.ChunkSize != lfPageLimit {
+		t.Fatalf("expected checkpoint chunkSize=%d, got %+v", lfPageLimit, savedCkpt)
 	}
 
 	// Heal chunk 3 and resume; all 400 spans must be recovered and checkpoint cleaned up.
@@ -1339,7 +1324,7 @@ func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
 	seenOffsets = nil
 	mu.Unlock()
 
-	headers, err := conn.FetchHeaders(context.Background(), "tr-ckpt-v2")
+	headers, err := conn.FetchHeaders(context.Background(), "tr-ckpt-shrink")
 	if err != nil {
 		t.Fatalf("resume FetchHeaders: %v", err)
 	}

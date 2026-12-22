@@ -320,7 +320,6 @@ func (c *LangfuseConnector) fetchHeadersV2Bounded(ctx context.Context, traceID s
 		nextCursor := meta.Cursor
 		if ckpt != nil {
 			state := lfCheckpoint{
-				Version:  lfCheckpointVersion,
 				Mode:     "v2",
 				Cursor:   nextCursor,
 				PageSize: c.aimd.v2Limit(),
@@ -403,7 +402,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 		if fullFetch && totalItems > 0 && len(collected) < totalItems {
 			if ckpt != nil {
 				_ = ckpt.appendPage(page1, lfCheckpoint{
-					Version:    lfCheckpointVersion,
 					Mode:       "v1",
 					TotalPages: 1,
 					TotalSpans: totalItems,
@@ -427,7 +425,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 		ReportProgress(ctx, lfV1Progress(traceID, 1, meta.TotalPages, unique1, totalItems, usedLimit, 0))
 		if ckpt != nil {
 			state := lfCheckpoint{
-				Version:        lfCheckpointVersion,
 				Mode:           "v1",
 				NextPage:       2,
 				TotalPages:     meta.TotalPages,
@@ -479,7 +476,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 				collected := lfDedupeHeaders(append(append([]model.SpanHeader(nil), prefix...), chunk1Headers...))
 				if ckpt != nil && len(chunk1Headers) > 0 {
 					_ = ckpt.appendPage(chunk1Headers, lfCheckpoint{
-						Version:    lfCheckpointVersion,
 						Mode:       "v1",
 						TotalPages: totalChunks,
 						TotalSpans: totalItems,
@@ -499,7 +495,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 		ReportProgress(ctx, lfV1Progress(traceID, 1, totalChunks, unique1, totalItems, usedLimit, 0))
 		if ckpt != nil {
 			state := lfCheckpoint{
-				Version:        lfCheckpointVersion,
 				Mode:           "v1",
 				NextPage:       2,
 				TotalPages:     totalChunks,
@@ -530,7 +525,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 	ReportProgress(ctx, lfV1Progress(traceID, 1, 0, lfCountUniqueHeaders(collected), totalItems, usedLimit, 0))
 	if ckpt != nil {
 		if err := ckpt.appendPage(page1, lfCheckpoint{
-			Version:    lfCheckpointVersion,
 			Mode:       "v1",
 			TotalSpans: totalItems,
 			PageSize:   usedLimit,
@@ -686,7 +680,6 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 						}
 						sort.Ints(cpList)
 						state := lfCheckpoint{
-							Version:        lfCheckpointVersion,
 							Mode:           "v1",
 							TotalPages:     totalChunks,
 							TotalSpans:     expectedTotal,
@@ -752,7 +745,6 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 					headers = append(headers, rHdrs...)
 					if ckpt != nil {
 						_ = ckpt.appendPage(rHdrs, lfCheckpoint{
-							Version:    lfCheckpointVersion,
 							Mode:       "v1",
 							TotalPages: (max(expectedTotal, rMeta.TotalItems) + chunkSize - 1) / chunkSize,
 							TotalSpans: max(expectedTotal, rMeta.TotalItems),
@@ -781,7 +773,6 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 				}
 				// Reset CompletedPages while retaining .part.jsonl spans so retries union cleanly.
 				_ = ckpt.appendPage(nil, lfCheckpoint{
-					Version:        lfCheckpointVersion,
 					Mode:           "v1",
 					TotalPages:     newTotalChunks,
 					TotalSpans:     expectedTotal,

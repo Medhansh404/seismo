@@ -464,7 +464,6 @@ func (c *LangfuseConnector) fetchV1UnknownTotal(ctx context.Context, traceID str
 		ReportProgress(ctx, lfV1Progress(traceID, pagesFetched, 0, uniqueCount, maxObservedTotal, usedLimit, 0))
 		if ckpt != nil && len(pageHeaders) > 0 {
 			state := lfCheckpoint{
-				Version:    lfCheckpointVersion,
 				Mode:       "v1",
 				TotalSpans: maxObservedTotal,
 				PageSize:   usedLimit,
@@ -621,10 +620,7 @@ func lfDedupeHeaders(headers []model.SpanHeader) []model.SpanHeader {
 	return out
 }
 
-const lfCheckpointVersion = 2
-
 type lfCheckpoint struct {
-	Version        int    `json:"version"`
 	Mode           string `json:"mode"`
 	Cursor         string `json:"cursor,omitempty"`
 	NextPage       int    `json:"next_page,omitempty"`
@@ -728,12 +724,6 @@ func (s *lfCheckpointStore) load() ([]model.SpanHeader, *lfCheckpoint, error) {
 	}
 	var ckpt lfCheckpoint
 	if err := json.Unmarshal(raw, &ckpt); err != nil {
-		return nil, nil, nil
-	}
-	// Discard legacy v1 checkpoints that could contain offset-collapsed holes.
-	if ckpt.Version < lfCheckpointVersion {
-		_ = os.Remove(s.jsonlPath)
-		_ = os.Remove(s.ckptPath)
 		return nil, nil, nil
 	}
 

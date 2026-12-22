@@ -26,7 +26,6 @@ const (
 	defaultDiskCacheTTL      = time.Hour
 	defaultDiskCacheMaxBytes = int64(512 << 20)
 	gzipMemberSpanLimit      = 4096
-	diskCacheSchemaVersion   = 2
 	diskCacheDirPerm         = 0o700
 	diskCacheFilePerm        = 0o600
 	dataFileSuffix           = ".jsonl.gz"
@@ -54,12 +53,11 @@ type CacheEntryInfo struct {
 }
 
 type cacheMeta struct {
-	SchemaVersion int       `json:"schema_version"`
-	Backend       string    `json:"backend"`
-	TraceID       string    `json:"trace_id"`
-	SpanCount     int       `json:"span_count"`
-	FetchedAt     time.Time `json:"fetched_at"`
-	Complete      bool      `json:"complete"`
+	Backend   string    `json:"backend"`
+	TraceID   string    `json:"trace_id"`
+	SpanCount int       `json:"span_count"`
+	FetchedAt time.Time `json:"fetched_at"`
+	Complete  bool      `json:"complete"`
 }
 
 // CachedConnector wraps a Connector with a local 0600 TTL header disk cache.
@@ -240,7 +238,7 @@ func ListCacheEntries(dir string) ([]CacheEntryInfo, error) {
 			continue
 		}
 		var meta cacheMeta
-		if err := json.Unmarshal(raw, &meta); err != nil || !meta.Complete || meta.SchemaVersion < diskCacheSchemaVersion {
+		if err := json.Unmarshal(raw, &meta); err != nil || !meta.Complete {
 			continue
 		}
 		key := strings.TrimSuffix(name, metaFileSuffix)
@@ -353,7 +351,7 @@ func (c *CachedConnector) readEntry(key, traceID string) ([]model.SpanHeader, bo
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
 		return nil, false, nil
 	}
-	if !meta.Complete || meta.SchemaVersion < diskCacheSchemaVersion || meta.Backend != c.inner.Name() || meta.TraceID != traceID {
+	if !meta.Complete || meta.Backend != c.inner.Name() || meta.TraceID != traceID {
 		return nil, false, nil
 	}
 	now := c.now()
@@ -394,12 +392,11 @@ func (c *CachedConnector) writeEntry(key, traceID string, headers []model.SpanHe
 	}
 
 	meta := cacheMeta{
-		SchemaVersion: diskCacheSchemaVersion,
-		Backend:       c.inner.Name(),
-		TraceID:       traceID,
-		SpanCount:     len(headers),
-		FetchedAt:     c.now().UTC(),
-		Complete:      true,
+		Backend:   c.inner.Name(),
+		TraceID:   traceID,
+		SpanCount: len(headers),
+		FetchedAt: c.now().UTC(),
+		Complete:  true,
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {

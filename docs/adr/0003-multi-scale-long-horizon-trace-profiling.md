@@ -29,7 +29,7 @@ Both **human engineers** and **debugging agents** need a profiling model that sc
   - Compact `Attributes` and a lazy pointer **`PayloadRef`** (`Backend`, `TraceID`, `SpanID`, `InputBytes`, `OutputBytes`, `Loaded`)
 - **Memory footprint**: At ~200 bytes per span, a 100,000-span run occupies ~20 MB in memory, allowing instant local indexing, SQL/statistical aggregation, and 60fps rendering.
 - **Lazy Payload Dereferencing**: Raw prompt, completion, and tool-output blobs are **never** fetched during Zoom 0, Zoom 1, or Zoom 2. They are fetched on demand from the upstream connector or local OTLP store via `PayloadRef` only when a user or agent explicitly requests a Zoom 3 slice for a specific span.
-- **Lossless, Reliable Header Loading**: Long-horizon trace ingestion prioritizes completeness over speed—taking the time to adapt, retry, and checkpoint through slow or intermittently failing upstream backends (Langfuse, OTel, etc.) rather than failing early or silently truncating—and only surfaces an explicit partial/error state (never marking a load or cache complete) when the connected backend is genuinely down or unrecoverable.
+- **Lossless, Reliable Header Loading**: Long-horizon trace ingestion pairs fast concurrent fetching with lossless completeness—adapting, retrying, and checkpointing through slow or intermittently failing upstream backends (Langfuse, OTel, etc.) rather than failing early or silently truncating—and only surfaces an explicit partial/error state (never marking a load or cache complete) when the connected backend is genuinely down or unrecoverable.
 
 ### 2. Unified Zoom 0–3 Progressive Profiling Model
 

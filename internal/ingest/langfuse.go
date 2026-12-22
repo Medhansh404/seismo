@@ -374,7 +374,10 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 			if chunkSize <= 0 {
 				chunkSize = lfPageLimit
 			}
-			return c.fetchV1Chunks(ctx, traceID, prefix, resume.TotalPages, resume.TotalSpans, chunkSize, resume.FixedPaging, from, to, doneChunks, ckpt)
+			if chunkSize < lfPageLimit {
+				c.aimd.setV1Cap(chunkSize)
+			}
+			return c.fetchV1Chunks(ctx, traceID, prefix, resume.TotalPages, resume.TotalSpans, chunkSize, from, to, doneChunks, ckpt)
 		}
 	}
 
@@ -391,7 +394,6 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 	}
 
 	totalItems := meta.TotalItems
-	fixedPaging := len(page1) > 0 && len(page1) < usedLimit && meta.TotalPages > 1
 
 	if len(page1) == 0 || meta.TotalPages == 1 {
 		collected := make([]model.SpanHeader, 0, len(prefix)+len(page1))
@@ -420,39 +422,18 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 		return collected, nil
 	}
 
-	if fixedPaging {
-		unique1 := lfCountUniqueHeaders(prefix, page1)
-		ReportProgress(ctx, lfV1Progress(traceID, 1, meta.TotalPages, unique1, totalItems, usedLimit, 0))
-		if ckpt != nil {
-			state := lfCheckpoint{
-				Mode:           "v1",
-				NextPage:       2,
-				TotalPages:     meta.TotalPages,
-				TotalSpans:     totalItems,
-				PageSize:       usedLimit,
-				ChunkSize:      len(page1),
-				FixedPaging:    true,
-				Count:          unique1,
-				CompletedPages: []int{1},
-			}
-			if err := ckpt.appendPage(page1, state); err != nil {
-				collected := lfDedupeHeaders(append(append([]model.SpanHeader(nil), prefix...), page1...))
-				return nil, lfWrapPartial(collected, totalItems, err)
-			}
-		}
-		collected := make([]model.SpanHeader, 0, len(prefix)+len(page1))
-		collected = append(collected, prefix...)
-		collected = append(collected, page1...)
-		return c.fetchV1Chunks(ctx, traceID, collected, meta.TotalPages, totalItems, len(page1), true, from, to, map[int]struct{}{1: {}}, ckpt)
-	}
-
 	if meta.TotalPages > 1 || totalItems > len(page1) {
 		chunkSize := lfPageLimit
+		if len(page1) > 0 && len(page1) < usedLimit && meta.TotalPages > 1 {
+			chunkSize = len(page1)
+			c.aimd.setV1Cap(chunkSize)
+		}
 		totalChunks := 0
 		if totalItems > 0 {
 			totalChunks = (totalItems + chunkSize - 1) / chunkSize
 		} else {
-			totalChunks = (meta.TotalPages*usedLimit + chunkSize - 1) / chunkSize
+			effectiveLimit := min(usedLimit, chunkSize)
+			totalChunks = (meta.TotalPages*effectiveLimit + chunkSize - 1) / chunkSize
 			if totalChunks < 1 {
 				totalChunks = 1
 			}
@@ -512,7 +493,7 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 		collected := make([]model.SpanHeader, 0, len(prefix)+len(chunk1Headers))
 		collected = append(collected, prefix...)
 		collected = append(collected, chunk1Headers...)
-		return c.fetchV1Chunks(ctx, traceID, collected, totalChunks, totalItems, chunkSize, false, from, to, map[int]struct{}{1: {}}, ckpt)
+		return c.fetchV1Chunks(ctx, traceID, collected, totalChunks, totalItems, chunkSize, from, to, map[int]struct{}{1: {}}, ckpt)
 	}
 
 	// Unknown total pages/items: stop if short page, otherwise continue sequentially.
@@ -537,7 +518,7 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 	return c.fetchV1UnknownTotal(ctx, traceID, collected, len(page1), from, to, ckpt)
 }
 
-func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, prefix []model.SpanHeader, totalChunks, initialTotalItems, chunkSize int, fixedPaging bool, from, to time.Time, doneChunks map[int]struct{}, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
+func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, prefix []model.SpanHeader, totalChunks, initialTotalItems, chunkSize int, from, to time.Time, doneChunks map[int]struct{}, ckpt *lfCheckpointStore) ([]model.SpanHeader, error) {
 	missing := make([]int, 0, totalChunks)
 	for ch := 1; ch <= totalChunks; ch++ {
 		if _, ok := doneChunks[ch]; !ok {
@@ -613,41 +594,31 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 					if childCtx.Err() != nil {
 						return
 					}
-					var (
-						hdrs    []model.SpanHeader
-						meta    lfPageMeta
-						usedLim int
-						err     error
-					)
-					if fixedPaging {
-						hdrs, meta, usedLim, err = c.fetchV1FixedPageAIMD(childCtx, traceID, chIdx, from, to)
-					} else {
-						startOff := (chIdx - 1) * chunkSize
-						endOff := chIdx * chunkSize
-						if initialTotalItems > 0 && endOff > initialTotalItems {
-							endOff = initialTotalItems
-						}
-						isLastUnknown := initialTotalItems == 0 && chIdx == totalChunks
-						onSubPage := func(subHdrs []model.SpanHeader, subMeta lfPageMeta, subLim int) {
-							stateMu.Lock()
-							if subMeta.TotalItems > maxObservedTotal {
-								maxObservedTotal = subMeta.TotalItems
-							}
-							uniqueSpans := recordLocked(subHdrs)
-							if subLim < chunkSize {
-								doneC := len(completed)
-								etaSec := 0
-								if rem := totalChunks - doneC; rem > 0 && chunksThisRun > 0 {
-									if elapsed := time.Since(startedAt).Seconds(); elapsed > 0 {
-										etaSec = int((elapsed / float64(chunksThisRun)) * float64(rem))
-									}
-								}
-								reportLocked(doneC, uniqueSpans, max(initialTotalItems, maxObservedTotal), subLim, etaSec)
-							}
-							stateMu.Unlock()
-						}
-						hdrs, meta, usedLim, err = c.fetchV1Chunk(childCtx, traceID, startOff, endOff, startOff, isLastUnknown, from, to, onSubPage)
+					startOff := (chIdx - 1) * chunkSize
+					endOff := chIdx * chunkSize
+					if initialTotalItems > 0 && endOff > initialTotalItems {
+						endOff = initialTotalItems
 					}
+					isLastUnknown := initialTotalItems == 0 && chIdx == totalChunks
+					onSubPage := func(subHdrs []model.SpanHeader, subMeta lfPageMeta, subLim int) {
+						stateMu.Lock()
+						if subMeta.TotalItems > maxObservedTotal {
+							maxObservedTotal = subMeta.TotalItems
+						}
+						uniqueSpans := recordLocked(subHdrs)
+						if subLim < chunkSize {
+							doneC := len(completed)
+							etaSec := 0
+							if rem := totalChunks - doneC; rem > 0 && chunksThisRun > 0 {
+								if elapsed := time.Since(startedAt).Seconds(); elapsed > 0 {
+									etaSec = int((elapsed / float64(chunksThisRun)) * float64(rem))
+								}
+							}
+							reportLocked(doneC, uniqueSpans, max(initialTotalItems, maxObservedTotal), subLim, etaSec)
+						}
+						stateMu.Unlock()
+					}
+					hdrs, meta, usedLim, err := c.fetchV1Chunk(childCtx, traceID, startOff, endOff, startOff, isLastUnknown, from, to, onSubPage)
 					if err != nil {
 						if len(hdrs) > 0 {
 							stateMu.Lock()
@@ -685,7 +656,6 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 							TotalSpans:     expectedTotal,
 							PageSize:       usedLim,
 							ChunkSize:      chunkSize,
-							FixedPaging:    fixedPaging,
 							Count:          uniqueSpans,
 							CompletedPages: cpList,
 						}
@@ -732,7 +702,7 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 
 	if from.IsZero() && to.IsZero() && expectedTotal > 0 && len(headers) < expectedTotal {
 		// Bounded head/tail recovery pass when a live trace grew mid-fetch.
-		if !fixedPaging && maxObservedTotal > initialTotalItems && chunkSize > 0 {
+		if maxObservedTotal > initialTotalItems && chunkSize > 0 {
 			recoveryChunks := lfBuildRecoveryChunks(initialTotalItems, maxObservedTotal, totalChunks, chunkSize)
 			for _, rc := range recoveryChunks {
 				startOff := (rc - 1) * chunkSize
@@ -768,7 +738,7 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 		if len(headers) < expectedTotal {
 			if ckpt != nil {
 				newTotalChunks := totalChunks
-				if !fixedPaging && chunkSize > 0 {
+				if chunkSize > 0 {
 					newTotalChunks = (expectedTotal + chunkSize - 1) / chunkSize
 				}
 				// Reset CompletedPages while retaining .part.jsonl spans so retries union cleanly.
@@ -778,7 +748,6 @@ func (c *LangfuseConnector) fetchV1Chunks(ctx context.Context, traceID string, p
 					TotalSpans:     expectedTotal,
 					PageSize:       c.aimd.v1Limit(),
 					ChunkSize:      chunkSize,
-					FixedPaging:    fixedPaging,
 					Count:          len(headers),
 					CompletedPages: nil,
 				})

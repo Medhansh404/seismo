@@ -39,6 +39,7 @@ type lfAIMD struct {
 	mu          sync.Mutex
 	v2Cur       int
 	v1Cur       int
+	v1Max       int
 	v2Successes int
 	v1Successes int
 	v1Workers   int
@@ -50,6 +51,7 @@ func newLFAIMD() *lfAIMD {
 	a := &lfAIMD{
 		v2Cur:     lfV2PageLimit,
 		v1Cur:     lfPageLimit,
+		v1Max:     lfPageLimit,
 		v1Workers: lfMaxConcurrentPages,
 	}
 	a.v1Cond = sync.NewCond(&a.mu)
@@ -72,6 +74,17 @@ func (a *lfAIMD) v1Concurrency() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.v1Workers
+}
+
+func (a *lfAIMD) setV1Cap(cap int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cap > 0 && cap < a.v1Max {
+		a.v1Max = cap
+		if a.v1Cur > a.v1Max {
+			a.v1Cur = a.v1Max
+		}
+	}
 }
 
 func (a *lfAIMD) onShrinkV2() (int, bool) {
@@ -131,11 +144,16 @@ func (a *lfAIMD) onShrinkV1(attemptedLimit int) (int, bool) {
 	if attemptedLimit > 0 && attemptedLimit > a.v1Cur {
 		return a.v1Cur, false
 	}
-	if a.v1Cur <= lfAIMDFloor {
-		a.v1Cur = lfAIMDFloor
+	floor := min(lfAIMDFloor, a.v1Max)
+	if a.v1Cur <= floor {
+		a.v1Cur = floor
 		return a.v1Cur, true
 	}
-	a.v1Cur = lfNextLowerRung(a.v1Cur, lfV1Ladder)
+	next := lfNextLowerRung(a.v1Cur, lfV1Ladder)
+	if next < floor {
+		next = floor
+	}
+	a.v1Cur = next
 	return a.v1Cur, false
 }
 
@@ -156,6 +174,9 @@ func (a *lfAIMD) onSuccessV1() {
 	if a.v1Successes >= lfAIMDGrowAfterSuccesses {
 		a.v1Successes = 0
 		a.v1Cur = lfNextHigherRung(a.v1Cur, lfV1Ladder)
+		if a.v1Cur > a.v1Max {
+			a.v1Cur = a.v1Max
+		}
 		if a.v1Workers < lfMaxConcurrentPages {
 			a.v1Workers++
 			a.v1Cond.Broadcast()
@@ -319,43 +340,6 @@ func (c *LangfuseConnector) fetchV1OffsetAIMD(ctx context.Context, traceID strin
 		limit := c.aimd.v1Limit()
 		reqPage := offset/limit + 1
 		headers, meta, err := c.fetchV1Page(ctx, traceID, reqPage, limit, from, to)
-		c.aimd.releaseV1Slot()
-		if err == nil {
-			c.aimd.onSuccessV1()
-			return headers, meta, limit, nil
-		}
-		if !lfIsShrinkableErr(ctx, err) {
-			return nil, lfPageMeta{}, limit, err
-		}
-		nextLim, wasAtFloor := c.aimd.onShrinkV1(limit)
-		ReportProgress(ctx, FetchProgress{
-			Phase:    "fetching",
-			TraceID:  traceID,
-			Backend:  c.Name(),
-			Percent:  -1,
-			PageSize: nextLim,
-			Message:  fmt.Sprintf("Upstream slow/504 — retrying with page size %d", nextLim),
-		})
-		if wasAtFloor {
-			floorFailures++
-			if floorFailures >= lfAIMDMaxFloorFailures {
-				return nil, lfPageMeta{}, limit, err
-			}
-		}
-		if err := c.sleep(ctx, lfAIMDBackoff(attempt)); err != nil {
-			return nil, lfPageMeta{}, limit, err
-		}
-	}
-}
-
-func (c *LangfuseConnector) fetchV1FixedPageAIMD(ctx context.Context, traceID string, page int, from, to time.Time) ([]model.SpanHeader, lfPageMeta, int, error) {
-	floorFailures := 0
-	for attempt := 0; ; attempt++ {
-		if err := c.aimd.acquireV1Slot(ctx); err != nil {
-			return nil, lfPageMeta{}, 0, err
-		}
-		limit := c.aimd.v1Limit()
-		headers, meta, err := c.fetchV1Page(ctx, traceID, page, limit, from, to)
 		c.aimd.releaseV1Slot()
 		if err == nil {
 			c.aimd.onSuccessV1()
@@ -628,7 +612,6 @@ type lfCheckpoint struct {
 	TotalSpans     int    `json:"total_spans,omitempty"`
 	PageSize       int    `json:"page_size,omitempty"`
 	ChunkSize      int    `json:"chunk_size,omitempty"`
-	FixedPaging    bool   `json:"fixed_paging,omitempty"`
 	Count          int    `json:"count"`
 	Fields         string `json:"fields,omitempty"`
 	CompletedPages []int  `json:"completed_pages,omitempty"`

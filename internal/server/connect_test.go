@@ -1238,3 +1238,89 @@ func TestHandleLoadTraceSerializesConcurrentLoads(t *testing.T) {
 		t.Fatalf("max concurrent FetchHeaders = %d, want 1", got)
 	}
 }
+
+func TestHandleLoadTraceCanceledQueuedLoadPreservesDoneProgress(t *testing.T) {
+	now := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	hdrs := []model.SpanHeader{
+		{SpanID: "sp-1", TraceID: "tr-done", Name: "step_1", Kind: model.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Second), Status: model.SpanStatusOK},
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var fetchCalls atomic.Int32
+	conn := &stubPartialModeConnector{
+		headers: hdrs,
+		onFetch: func(_ context.Context, _ string) {
+			if fetchCalls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+		},
+	}
+
+	srv, err := New(Config{
+		Addr:      "127.0.0.1:0",
+		Connector: conn,
+		ConfigDir: filepath.Join(t.TempDir(), "seismo"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	firstCode := 0
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-done"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b))
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		firstCode = rec.Code
+	}()
+
+	<-firstEntered
+
+	queuedCtx, cancelQueued := context.WithCancel(context.Background())
+	queuedCode := 0
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b, _ := json.Marshal(loadTraceRequest{TraceID: "tr-queued"})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/traces/load", bytes.NewReader(b)).WithContext(queuedCtx)
+		req.Header.Set("X-Seismo-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		queuedCode = rec.Code
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelQueued()
+	close(releaseFirst)
+	wg.Wait()
+
+	if firstCode != http.StatusOK {
+		t.Fatalf("first load status = %d, want 200", firstCode)
+	}
+	if queuedCode == http.StatusOK {
+		t.Fatalf("canceled queued load unexpectedly returned 200")
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("FetchHeaders calls = %d, want 1", got)
+	}
+
+	progReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/traces/progress", nil)
+	progReq.Header.Set("X-Seismo-Token", srv.Token())
+	progRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(progRec, progReq)
+	var prog loadProgressState
+	if err := json.Unmarshal(progRec.Body.Bytes(), &prog); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if prog.Phase != "done" || prog.Percent != 100 || prog.TraceID != "tr-done" {
+		t.Fatalf("canceled queued load clobbered done progress: %+v", prog)
+	}
+}

@@ -332,6 +332,10 @@ func (s *Server) handleLoadTrace(w http.ResponseWriter, r *http.Request) {
 	// Serialize trace loads so concurrent requests cannot collide on .part checkpoints or progress state.
 	s.loadOpMu.Lock()
 	defer s.loadOpMu.Unlock()
+	if ctx.Err() != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "trace load canceled")
+		return
+	}
 
 	s.startLoadProgress(traceID, conn.Name())
 	loadDonePhase := "error"

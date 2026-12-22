@@ -838,7 +838,7 @@ func TestLangfuseAIMDV1WorkerRegrowth(t *testing.T) {
 	if got := a.v1Concurrency(); got != lfMaxConcurrentPages {
 		t.Fatalf("initial v1Concurrency=%d want %d", got, lfMaxConcurrentPages)
 	}
-	a.onShrinkV1()
+	a.onShrinkV1(a.v1Limit())
 	if got := a.v1Concurrency(); got != 1 {
 		t.Fatalf("after shrink v1Concurrency=%d want 1", got)
 	}
@@ -968,5 +968,602 @@ func TestLangfuseEstimateFetchV1AndV2(t *testing.T) {
 	}
 	if est2.APIMode != "v2" {
 		t.Fatalf("unexpected v2 estimate: %+v", est2)
+	}
+}
+
+func makeV1MockObs(total int, traceID string, errStart, errEnd int) []map[string]any {
+	base := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
+	obs := make([]map[string]any, total)
+	for i := 0; i < total; i++ {
+		level := "DEFAULT"
+		statusMsg := ""
+		if i >= errStart && i < errEnd {
+			level = "ERROR"
+			statusMsg = fmt.Sprintf("err-%d", i)
+		}
+		start := base.Add(time.Duration(total-i) * time.Millisecond)
+		obs[i] = map[string]any{
+			"id":            fmt.Sprintf("sp-%05d", i),
+			"traceId":       traceID,
+			"type":          "TOOL",
+			"name":          fmt.Sprintf("op-%d", i),
+			"level":         level,
+			"statusMessage": statusMsg,
+			"startTime":     start.Format(time.RFC3339Nano),
+			"endTime":       start.Add(time.Millisecond).Format(time.RFC3339Nano),
+		}
+	}
+	return obs
+}
+
+func writeV1PagedSlice(w http.ResponseWriter, all []map[string]any, page, limit, reportedTotal int) {
+	total := len(all)
+	if reportedTotal <= 0 {
+		reportedTotal = total
+	}
+	totalPages := 0
+	if reportedTotal > 0 && limit > 0 {
+		totalPages = (reportedTotal + limit - 1) / limit
+	}
+	startIdx := (page - 1) * limit
+	endIdx := startIdx + limit
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx > total {
+		startIdx = total
+	}
+	if endIdx > total {
+		endIdx = total
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": all[startIdx:endIdx],
+		"meta": map[string]any{
+			"page":       page,
+			"limit":      limit,
+			"totalItems": reportedTotal,
+			"totalPages": totalPages,
+		},
+	})
+}
+
+func TestLangfuseV1AIMDShrinkRegrowNoHoles(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalSpans = 650
+	all := makeV1MockObs(totalSpans, "tr-no-holes", 310, 349)
+
+	var mu sync.Mutex
+	seenLimits := make(map[int]int)
+	var failStep atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		mu.Lock()
+		seenLimits[limit]++
+		mu.Unlock()
+
+		// Force 100 -> 50 -> 25 -> 10 on chunk 2, then let AIMD regrow back to 100.
+		if page >= 2 && limit > 10 && failStep.Load() < 3 {
+			if (limit == 100 && failStep.CompareAndSwap(0, 1)) ||
+				(limit == 50 && failStep.CompareAndSwap(1, 2)) ||
+				(limit == 25 && failStep.CompareAndSwap(2, 3)) {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_, _ = w.Write([]byte("504 timeout"))
+				return
+			}
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-no-holes")
+	if err != nil {
+		t.Fatalf("FetchHeaders: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d unique spans, want %d", len(headers), totalSpans)
+	}
+	errCount := 0
+	for _, h := range headers {
+		if h.Status == model.SpanStatusError {
+			errCount++
+		}
+	}
+	if errCount != 39 {
+		t.Fatalf("got %d ERROR spans, want 39", errCount)
+	}
+
+	allowed := map[int]bool{100: true, 50: true, 25: true, 10: true}
+	mu.Lock()
+	defer mu.Unlock()
+	for lim := range seenLimits {
+		if !allowed[lim] {
+			t.Fatalf("saw non-divisor v1 limit %d; all seen=%v", lim, seenLimits)
+		}
+	}
+	if seenLimits[10] == 0 || seenLimits[25] == 0 || seenLimits[50] == 0 {
+		t.Fatalf("expected full shrink+regrow ladder traversal, saw=%v", seenLimits)
+	}
+}
+
+func TestLangfuseV1504StormAndStaleShrinkGuard(t *testing.T) {
+	a := newLFAIMD()
+	// 4 in-flight workers at limit=100 hitting one 504 burst must only shrink once (100 -> 50).
+	lim1, floor1 := a.onShrinkV1(100)
+	lim2, floor2 := a.onShrinkV1(100)
+	lim3, floor3 := a.onShrinkV1(100)
+	lim4, floor4 := a.onShrinkV1(100)
+	if lim1 != 50 || lim2 != 50 || lim3 != 50 || lim4 != 50 {
+		t.Fatalf("stale shrink cascade detected: got [%d %d %d %d], want all 50", lim1, lim2, lim3, lim4)
+	}
+	if floor1 || floor2 || floor3 || floor4 {
+		t.Fatal("expected wasAtFloor=false when shrinking from 100")
+	}
+
+	// End-to-end 504 storm across concurrent workers must still recover 100% of spans.
+	pub, sec := lfTestKeys()
+	const totalSpans = 800
+	all := makeV1MockObs(totalSpans, "tr-storm", 0, 0)
+	var reqCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		n := reqCount.Add(1)
+		if n >= 2 && n <= 5 && limit == 100 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504 burst"))
+			return
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-storm")
+	if err != nil {
+		t.Fatalf("FetchHeaders storm: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans after 504 storm, want %d", len(headers), totalSpans)
+	}
+}
+
+func TestLangfuseV1DynamicConcurrencyDropAndRegrowth(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalSpans = 1400
+	all := makeV1MockObs(totalSpans, "tr-conc", 0, 0)
+
+	var inFlight atomic.Int32
+	var shrank atomic.Bool
+	var afterShrinkSuccesses atomic.Int32
+	var maxInFlightDuringThrottle atomic.Int32
+	var maxInFlightAfterRegrow atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+
+		// Trigger a single 504 on page 1 at limit=100 so v1Workers drops to 1 before pool starts.
+		if page == 1 && limit == 100 && shrank.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504 on page 1"))
+			return
+		}
+
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+
+		succ := afterShrinkSuccesses.Load()
+		if shrank.Load() {
+			if succ < lfAIMDGrowAfterSuccesses {
+				for {
+					prev := maxInFlightDuringThrottle.Load()
+					if cur <= prev || maxInFlightDuringThrottle.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+			} else if succ >= lfAIMDGrowAfterSuccesses+2 {
+				for {
+					prev := maxInFlightAfterRegrow.Load()
+					if cur <= prev || maxInFlightAfterRegrow.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+		if shrank.Load() {
+			afterShrinkSuccesses.Add(1)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-conc")
+	if err != nil {
+		t.Fatalf("FetchHeaders: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans, want %d", len(headers), totalSpans)
+	}
+	if got := maxInFlightDuringThrottle.Load(); got != 1 {
+		t.Fatalf("expected maxInFlight=1 while throttled, got %d", got)
+	}
+	if got := maxInFlightAfterRegrow.Load(); got < 2 {
+		t.Fatalf("expected concurrency to regrow >= 2 mid-run, got maxInFlight=%d", got)
+	}
+}
+
+func TestLangfuseV1CheckpointResumeAcrossShrinksAndLegacyDiscard(t *testing.T) {
+	pub, sec := lfTestKeys()
+	ckptDir := filepath.Join(t.TempDir(), "ckpt")
+	const totalSpans = 400
+	all := makeV1MockObs(totalSpans, "tr-ckpt-v2", 0, 0)
+
+	var failChunk3 atomic.Bool
+	failChunk3.Store(true)
+	var shrunkOnce atomic.Bool
+	var mu sync.Mutex
+	seenOffsets := make([]int, 0)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		off := (page - 1) * limit
+		mu.Lock()
+		seenOffsets = append(seenOffsets, off)
+		mu.Unlock()
+
+		if off == 100 && limit == 100 && shrunkOnce.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504 chunk 2"))
+			return
+		}
+		if off >= 200 && off < 300 && failChunk3.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("hard fail chunk 3"))
+			return
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	// Seed a legacy v1 checkpoint (Version=0) with only 1 span and all pages marked done.
+	store, err := newLFCheckpointStore(ckptDir, srv.URL, "tr-ckpt-v2")
+	if err != nil {
+		t.Fatalf("newLFCheckpointStore: %v", err)
+	}
+	if err := store.appendPage([]model.SpanHeader{{SpanID: "stale-v1", TraceID: "tr-ckpt-v2"}}, lfCheckpoint{
+		Version:        0,
+		Mode:           "v1",
+		TotalPages:     4,
+		TotalSpans:     400,
+		CompletedPages: []int{1, 2, 3, 4},
+	}); err != nil {
+		t.Fatalf("seed legacy ckpt: %v", err)
+	}
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:       srv.URL,
+		PublicKey:     pub,
+		SecretKey:     sec,
+		HTTPClient:    srv.Client(),
+		CheckpointDir: ckptDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	// First run must discard legacy v1 checkpoint, hit 504 on chunk 2, fail on chunk 3, and save v2 checkpoint.
+	_, err = conn.FetchHeaders(context.Background(), "tr-ckpt-v2")
+	var partial *PartialFetchError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected *PartialFetchError, got %v", err)
+	}
+	if partial.TotalSpans != totalSpans || partial.Fetched == 0 {
+		t.Fatalf("unexpected partial metadata: fetched=%d total=%d", partial.Fetched, partial.TotalSpans)
+	}
+	for _, h := range partial.Headers {
+		if h.SpanID == "stale-v1" {
+			t.Fatal("legacy v1 checkpoint span leaked into v2 fetch")
+		}
+	}
+
+	// Verify on-disk checkpoint has Version=2 and ChunkSize=100.
+	_, savedCkpt, err := store.load()
+	if err != nil || savedCkpt == nil {
+		t.Fatalf("load v2 checkpoint: ckpt=%v err=%v", savedCkpt, err)
+	}
+	if savedCkpt.Version != lfCheckpointVersion || savedCkpt.ChunkSize != lfPageLimit {
+		t.Fatalf("expected v2 checkpoint with chunkSize=%d, got %+v", lfPageLimit, savedCkpt)
+	}
+
+	// Heal chunk 3 and resume; all 400 spans must be recovered and checkpoint cleaned up.
+	failChunk3.Store(false)
+	mu.Lock()
+	seenOffsets = nil
+	mu.Unlock()
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-ckpt-v2")
+	if err != nil {
+		t.Fatalf("resume FetchHeaders: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d resumed spans, want %d", len(headers), totalSpans)
+	}
+	mu.Lock()
+	for _, off := range seenOffsets {
+		if off == 0 {
+			t.Fatalf("resume should not re-fetch already completed chunk 1, saw offsets %v", seenOffsets)
+		}
+	}
+	mu.Unlock()
+
+	rem, err := os.ReadDir(ckptDir)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected empty checkpoint dir after completion, got %d files (err=%v)", len(rem), err)
+	}
+}
+
+func TestLangfuseV1PermanentHoleRefusalAndRetryUnion(t *testing.T) {
+	pub, sec := lfTestKeys()
+	ckptDir := filepath.Join(t.TempDir(), "ckpt")
+	const totalSpans = 300
+	all := makeV1MockObs(totalSpans, "tr-hole", 0, 0)
+
+	// Run 1 drops rows 110..119 (returns duplicates of 100..109 instead).
+	// Run 2 restores 110..119 but drops 0..4 (returns duplicates of 5..9), testing union with .part.jsonl!
+	var runPhase atomic.Int32
+	runPhase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		dataset := make([]map[string]any, len(all))
+		copy(dataset, all)
+		if runPhase.Load() == 1 {
+			for i := 110; i < 120; i++ {
+				dataset[i] = dataset[i-10]
+			}
+		} else {
+			for i := 0; i < 5; i++ {
+				dataset[i] = dataset[i+5]
+			}
+		}
+		writeV1PagedSlice(w, dataset, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:       srv.URL,
+		PublicKey:     pub,
+		SecretKey:     sec,
+		HTTPClient:    srv.Client(),
+		CheckpointDir: ckptDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	_, err = conn.FetchHeaders(context.Background(), "tr-hole")
+	var partial *PartialFetchError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected *PartialFetchError on permanent hole, got %v", err)
+	}
+	if partial.Fetched != 290 || partial.TotalSpans != 300 {
+		t.Fatalf("got Fetched=%d TotalSpans=%d, want 290/300", partial.Fetched, partial.TotalSpans)
+	}
+
+	// Checkpoint must be retained with CompletedPages reset so retry unions cleanly.
+	store, _ := newLFCheckpointStore(ckptDir, srv.URL, "tr-hole")
+	prefix, ckpt, err := store.load()
+	if err != nil || ckpt == nil {
+		t.Fatalf("expected retained checkpoint after mismatch, got ckpt=%v err=%v", ckpt, err)
+	}
+	if len(ckpt.CompletedPages) != 0 {
+		t.Fatalf("expected CompletedPages reset on mismatch, got %v", ckpt.CompletedPages)
+	}
+	if len(lfDedupeHeaders(prefix)) != 290 {
+		t.Fatalf("expected 290 preserved spans in .part.jsonl, got %d", len(lfDedupeHeaders(prefix)))
+	}
+
+	// Retry in phase 2: union of .part.jsonl (has 0..4) + phase 2 (has 110..119) = 300!
+	runPhase.Store(2)
+	headers, err := conn.FetchHeaders(context.Background(), "tr-hole")
+	if err != nil {
+		t.Fatalf("retry union FetchHeaders: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans after retry union, want %d", len(headers), totalSpans)
+	}
+}
+
+func TestLangfuseV1LiveGrowthHeadTailRecovery(t *testing.T) {
+	pub, sec := lfTestKeys()
+	initial := makeV1MockObs(250, "tr-grow", 0, 0)
+	// Simulate 30 new spans prepended at the head (descending order) after chunk 1.
+	grown := make([]map[string]any, 0, 280)
+	for i := 0; i < 30; i++ {
+		grown = append(grown, map[string]any{
+			"id":        fmt.Sprintf("new-%03d", i),
+			"traceId":   "tr-grow",
+			"type":      "TOOL",
+			"name":      "new-op",
+			"startTime": time.Date(2026, 3, 15, 13, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano),
+			"endTime":   time.Date(2026, 3, 15, 13, 0, 1, 0, time.UTC).Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	grown = append(grown, initial...)
+
+	var servedPage1 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if page == 1 && servedPage1.CompareAndSwap(false, true) {
+			writeV1PagedSlice(w, initial, page, limit, len(initial))
+			return
+		}
+		writeV1PagedSlice(w, grown, page, limit, len(grown))
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+
+	headers, err := conn.FetchHeaders(context.Background(), "tr-grow")
+	if err != nil {
+		t.Fatalf("FetchHeaders live growth: %v", err)
+	}
+	if len(headers) != len(grown) {
+		t.Fatalf("got %d spans after live-growth recovery, want %d", len(headers), len(grown))
+	}
+}
+
+func TestLangfuseV1MonotonicUniqueProgress(t *testing.T) {
+	pub, sec := lfTestKeys()
+	const totalSpans = 900
+	all := makeV1MockObs(totalSpans, "tr-mono", 0, 0)
+	var shrunk atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/public/v2/observations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if page == 3 && limit == 100 && shrunk.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte("504"))
+			return
+		}
+		// Reverse-stagger delays to maximize out-of-order completion pressure.
+		if page > 1 && page < 10 {
+			time.Sleep(time.Duration(10-page) * time.Millisecond)
+		}
+		writeV1PagedSlice(w, all, page, limit, totalSpans)
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	conn.sleepFn = lfNoSleep
+
+	var mu sync.Mutex
+	var events []FetchProgress
+	ctx := WithProgress(context.Background(), func(p FetchProgress) {
+		mu.Lock()
+		events = append(events, p)
+		mu.Unlock()
+	})
+
+	headers, err := conn.FetchHeaders(ctx, "tr-mono")
+	if err != nil {
+		t.Fatalf("FetchHeaders: %v", err)
+	}
+	if len(headers) != totalSpans {
+		t.Fatalf("got %d spans, want %d", len(headers), totalSpans)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	maxSpans := 0
+	maxPages := 0
+	for i, ev := range events {
+		if ev.SpansFetched > 0 {
+			if ev.SpansFetched < maxSpans {
+				t.Fatalf("progress SpansFetched regressed at event %d: %d -> %d", i, maxSpans, ev.SpansFetched)
+			}
+			maxSpans = ev.SpansFetched
+		}
+		if ev.PagesFetched > 0 {
+			if ev.PagesFetched < maxPages {
+				t.Fatalf("progress PagesFetched regressed at event %d: %d -> %d", i, maxPages, ev.PagesFetched)
+			}
+			maxPages = ev.PagesFetched
+		}
+	}
+	if maxSpans != totalSpans {
+		t.Fatalf("final reported SpansFetched=%d want %d", maxSpans, totalSpans)
 	}
 }

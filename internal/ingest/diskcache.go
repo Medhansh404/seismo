@@ -26,6 +26,7 @@ const (
 	defaultDiskCacheTTL      = time.Hour
 	defaultDiskCacheMaxBytes = int64(512 << 20)
 	gzipMemberSpanLimit      = 4096
+	diskCacheSchemaVersion   = 2
 	diskCacheDirPerm         = 0o700
 	diskCacheFilePerm        = 0o600
 	dataFileSuffix           = ".jsonl.gz"
@@ -53,11 +54,12 @@ type CacheEntryInfo struct {
 }
 
 type cacheMeta struct {
-	Backend   string    `json:"backend"`
-	TraceID   string    `json:"trace_id"`
-	SpanCount int       `json:"span_count"`
-	FetchedAt time.Time `json:"fetched_at"`
-	Complete  bool      `json:"complete"`
+	SchemaVersion int       `json:"schema_version"`
+	Backend       string    `json:"backend"`
+	TraceID       string    `json:"trace_id"`
+	SpanCount     int       `json:"span_count"`
+	FetchedAt     time.Time `json:"fetched_at"`
+	Complete      bool      `json:"complete"`
 }
 
 // CachedConnector wraps a Connector with a local 0600 TTL header disk cache.
@@ -238,14 +240,20 @@ func ListCacheEntries(dir string) ([]CacheEntryInfo, error) {
 			continue
 		}
 		var meta cacheMeta
-		if err := json.Unmarshal(raw, &meta); err != nil || !meta.Complete {
+		if err := json.Unmarshal(raw, &meta); err != nil || !meta.Complete || meta.SchemaVersion < diskCacheSchemaVersion {
 			continue
 		}
 		key := strings.TrimSuffix(name, metaFileSuffix)
-		size := metaInfo.Size()
-		if dataInfo, err := lstatRegularFile(filepath.Join(resolved, key+dataFileSuffix)); err == nil {
-			size += dataInfo.Size()
+		dataPath := filepath.Join(resolved, key+dataFileSuffix)
+		dataInfo, err := lstatRegularFile(dataPath)
+		if err != nil {
+			continue
 		}
+		headers, err := readGzipJSONL(dataPath)
+		if err != nil || len(headers) != meta.SpanCount {
+			continue
+		}
+		size := metaInfo.Size() + dataInfo.Size()
 		entries = append(entries, CacheEntryInfo{
 			Key:       key,
 			Backend:   meta.Backend,
@@ -345,7 +353,7 @@ func (c *CachedConnector) readEntry(key, traceID string) ([]model.SpanHeader, bo
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
 		return nil, false, nil
 	}
-	if !meta.Complete || meta.Backend != c.inner.Name() || meta.TraceID != traceID {
+	if !meta.Complete || meta.SchemaVersion < diskCacheSchemaVersion || meta.Backend != c.inner.Name() || meta.TraceID != traceID {
 		return nil, false, nil
 	}
 	now := c.now()
@@ -354,7 +362,7 @@ func (c *CachedConnector) readEntry(key, traceID string) ([]model.SpanHeader, bo
 	}
 
 	headers, err := readGzipJSONL(dataPath)
-	if err != nil {
+	if err != nil || len(headers) != meta.SpanCount {
 		return nil, false, nil
 	}
 
@@ -386,11 +394,12 @@ func (c *CachedConnector) writeEntry(key, traceID string, headers []model.SpanHe
 	}
 
 	meta := cacheMeta{
-		Backend:   c.inner.Name(),
-		TraceID:   traceID,
-		SpanCount: len(headers),
-		FetchedAt: c.now().UTC(),
-		Complete:  true,
+		SchemaVersion: diskCacheSchemaVersion,
+		Backend:       c.inner.Name(),
+		TraceID:       traceID,
+		SpanCount:     len(headers),
+		FetchedAt:     c.now().UTC(),
+		Complete:      true,
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {

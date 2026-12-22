@@ -623,3 +623,79 @@ func TestDiskCache_RemoteTriagerAndWindowFetcher(t *testing.T) {
 		t.Fatalf("FetchPayload passthrough failed: err=%v calls=%d", err, full.payloadCalls.Load())
 	}
 }
+
+func TestDiskCache_SchemaV2InvalidationAndPartialRefusal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	base := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+
+	inner := &stubDiskCacheConnector{
+		name: "langfuse",
+		headers: map[string][]model.SpanHeader{
+			"tr-v2": makeTestSpans("tr-v2", 5, base),
+		},
+	}
+	cc, err := NewCachedConnector(inner, DiskCacheConfig{Dir: dir, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewCachedConnector: %v", err)
+	}
+
+	// Populate a valid v2 entry first, then downgrade its metadata to legacy v1 (schema_version=0).
+	if _, err := cc.FetchHeaders(context.Background(), "tr-v2"); err != nil {
+		t.Fatalf("initial FetchHeaders: %v", err)
+	}
+	key := cc.cacheKey("tr-v2")
+	metaPath := filepath.Join(dir, key+metaFileSuffix)
+	legacyMeta := fmt.Sprintf(`{"backend":"langfuse","trace_id":"tr-v2","span_count":5,"fetched_at":%q,"complete":true}`, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(metaPath, []byte(legacyMeta), 0o600); err != nil {
+		t.Fatalf("write legacy meta: %v", err)
+	}
+
+	// ListCacheEntries and FetchHeaders must both ignore legacy v1 cache entries.
+	if listed, err := ListCacheEntries(dir); err != nil || len(listed) != 0 {
+		t.Fatalf("expected legacy v1 cache entry hidden from ListCacheEntries, got %d (err=%v)", len(listed), err)
+	}
+	if _, err := cc.FetchHeaders(context.Background(), "tr-v2"); err != nil {
+		t.Fatalf("re-fetch after legacy invalidation: %v", err)
+	}
+	if inner.fetchCalls.Load() != 2 {
+		t.Fatalf("expected legacy v1 cache miss (2 inner calls), got %d", inner.fetchCalls.Load())
+	}
+
+	// Tamper span_count mismatch on a v2 entry -> must miss and be excluded from ListCacheEntries.
+	badCountMeta := fmt.Sprintf(`{"schema_version":2,"backend":"langfuse","trace_id":"tr-v2","span_count":99,"fetched_at":%q,"complete":true}`, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(metaPath, []byte(badCountMeta), 0o600); err != nil {
+		t.Fatalf("write mismatched meta: %v", err)
+	}
+	if listed, err := ListCacheEntries(dir); err != nil || len(listed) != 0 {
+		t.Fatalf("expected span_count-mismatched entry hidden from ListCacheEntries, got %d (err=%v)", len(listed), err)
+	}
+	if _, err := cc.FetchHeaders(context.Background(), "tr-v2"); err != nil {
+		t.Fatalf("re-fetch after span_count mismatch: %v", err)
+	}
+	if inner.fetchCalls.Load() != 3 {
+		t.Fatalf("expected span_count mismatch cache miss (3 inner calls), got %d", inner.fetchCalls.Load())
+	}
+
+	// PartialFetchError must NEVER be cached on disk.
+	partialInner := &stubDiskCacheConnector{
+		name: "langfuse",
+		fetchErr: &PartialFetchError{
+			Fetched:    3,
+			TotalSpans: 10,
+			Headers:    makeTestSpans("tr-partial", 3, base),
+			Cause:      errors.New("incomplete"),
+		},
+	}
+	ccPartial, err := NewCachedConnector(partialInner, DiskCacheConfig{Dir: dir, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewCachedConnector(partial): %v", err)
+	}
+	_, err = ccPartial.FetchHeaders(context.Background(), "tr-partial")
+	var pErr *PartialFetchError
+	if !errors.As(err, &pErr) {
+		t.Fatalf("expected *PartialFetchError, got %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, ccPartial.cacheKey("tr-partial")+metaFileSuffix)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("partial fetch must not write cache meta file, statErr=%v", statErr)
+	}
+}

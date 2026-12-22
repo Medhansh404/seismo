@@ -424,7 +424,7 @@ func (c *LangfuseConnector) fetchV1WithOptions(ctx context.Context, traceID stri
 
 	if meta.TotalPages > 1 || totalItems > len(page1) {
 		chunkSize := lfPageLimit
-		if len(page1) > 0 && len(page1) < usedLimit && meta.TotalPages > 1 {
+		if len(page1) > 0 && len(page1) < usedLimit {
 			chunkSize = len(page1)
 			c.aimd.setV1Cap(chunkSize)
 		}

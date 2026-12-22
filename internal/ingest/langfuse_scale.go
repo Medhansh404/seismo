@@ -76,7 +76,7 @@ func (a *lfAIMD) v1Concurrency() int {
 	return a.v1Workers
 }
 
-func (a *lfAIMD) setV1Cap(cap int) {
+func (a *lfAIMD) setV1Cap(cap int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if cap > 0 && cap < a.v1Max {
@@ -84,7 +84,15 @@ func (a *lfAIMD) setV1Cap(cap int) {
 		if a.v1Cur > a.v1Max {
 			a.v1Cur = a.v1Max
 		}
+		return true
 	}
+	return false
+}
+
+func (a *lfAIMD) v1Cap() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.v1Max
 }
 
 func (a *lfAIMD) onShrinkV2() (int, bool) {
@@ -382,11 +390,22 @@ func (c *LangfuseConnector) fetchV1Chunk(ctx context.Context, traceID string, st
 		if err != nil {
 			return chunkHeaders, lastMeta, lastLimit, err
 		}
-		lastMeta = meta
-		lastLimit = usedLimit
 		reqPage := pos/usedLimit + 1
 		pageStart := (reqPage - 1) * usedLimit
 		pageEnd := reqPage * usedLimit
+		discoveredCap := 0
+		if meta.Limit > 0 && meta.Limit < usedLimit {
+			discoveredCap = meta.Limit
+		} else if len(hdrs) > 0 && len(hdrs) < usedLimit && (meta.TotalPages > reqPage || (meta.TotalItems > 0 && pageStart+len(hdrs) < endOff && pageStart+len(hdrs) < meta.TotalItems)) {
+			discoveredCap = len(hdrs)
+		}
+		if discoveredCap > 0 {
+			if c.aimd.setV1Cap(discoveredCap) || usedLimit > c.aimd.v1Cap() {
+				continue
+			}
+		}
+		lastMeta = meta
+		lastLimit = usedLimit
 		chunkHeaders = append(chunkHeaders, hdrs...)
 		if onSubPage != nil {
 			onSubPage(hdrs, meta, usedLimit)

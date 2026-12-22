@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -600,9 +602,74 @@ func TestConfigStore_RejectsSymlink(t *testing.T) {
 	}
 }
 
+type mockObservation struct {
+	ID        string `json:"id"`
+	TraceID   string `json:"traceId"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	StartTime string `json:"startTime"`
+	EndTime   string `json:"endTime"`
+}
+
+func buildMockObservations(traceID string, count int) []mockObservation {
+	base := time.Date(2026, 3, 10, 10, 0, 0, 0, time.UTC)
+	out := make([]mockObservation, count)
+	for i := 0; i < count; i++ {
+		obsType := "SPAN"
+		if i%2 == 0 {
+			obsType = "GENERATION"
+		}
+		start := base.Add(time.Duration(i) * time.Second)
+		out[i] = mockObservation{
+			ID:        fmt.Sprintf("obs-%d", i+1),
+			TraceID:   traceID,
+			Name:      fmt.Sprintf("step_%d", i+1),
+			Type:      obsType,
+			StartTime: start.Format(time.RFC3339),
+			EndTime:   start.Add(time.Second).Format(time.RFC3339),
+		}
+	}
+	return out
+}
+
+func parsePageAndLimit(r *http.Request) (int, int) {
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < 1 {
+		limit = 100
+	}
+	return page, limit
+}
+
+func writeSlicedObservations(w http.ResponseWriter, rows []mockObservation, page, limit int) {
+	total := len(rows)
+	totalPages := (total + limit - 1) / limit
+	start := (page - 1) * limit
+	if start > total {
+		start = total
+	}
+	end := page * limit
+	if end > total {
+		end = total
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": rows[start:end],
+		"meta": map[string]int{
+			"page":       page,
+			"limit":      limit,
+			"totalItems": total,
+			"totalPages": totalPages,
+		},
+	})
+}
+
 func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 	lfPub := synthCred("pub", "2211")
 	lfSec := synthCred("sec", "6655")
+	dataset := buildMockObservations("tr-multi-1", 250)
 
 	var pageHits atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -616,21 +683,9 @@ func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"data":[{"id":"tr-multi-1","name":"multi-page-agent","timestamp":"2026-03-10T10:00:00Z"}]}`))
 		case "/api/public/observations":
-			page := r.URL.Query().Get("page")
-			if page == "" {
-				page = "1"
-			}
+			page, limit := parsePageAndLimit(r)
 			pageHits.Add(1)
-			switch page {
-			case "1":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p1-1","traceId":"tr-multi-1","name":"step_1","type":"GENERATION","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"},{"id":"obs-p1-2","traceId":"tr-multi-1","name":"step_2","type":"SPAN","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":1,"totalPages":3}}`))
-			case "2":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p2-1","traceId":"tr-multi-1","name":"step_3","type":"GENERATION","startTime":"2026-03-10T10:00:02Z","endTime":"2026-03-10T10:00:03Z"},{"id":"obs-p2-2","traceId":"tr-multi-1","name":"step_4","type":"SPAN","startTime":"2026-03-10T10:00:03Z","endTime":"2026-03-10T10:00:04Z"}],"meta":{"page":2,"totalPages":3}}`))
-			case "3":
-				_, _ = w.Write([]byte(`{"data":[{"id":"obs-p3-1","traceId":"tr-multi-1","name":"step_5","type":"GENERATION","startTime":"2026-03-10T10:00:04Z","endTime":"2026-03-10T10:00:05Z"},{"id":"obs-p3-2","traceId":"tr-multi-1","name":"step_6","type":"SPAN","startTime":"2026-03-10T10:00:05Z","endTime":"2026-03-10T10:00:06Z"}],"meta":{"page":3,"totalPages":3}}`))
-			default:
-				http.NotFound(w, r)
-			}
+			writeSlicedObservations(w, dataset, page, limit)
 		default:
 			http.NotFound(w, r)
 		}
@@ -677,8 +732,8 @@ func TestHandleLoadTraceMultiPagePagination(t *testing.T) {
 	if err := json.Unmarshal(loadRec.Body.Bytes(), &summary); err != nil {
 		t.Fatalf("decode summary: %v", err)
 	}
-	if summary.TraceID != "tr-multi-1" || summary.SpanCount != 6 {
-		t.Fatalf("summary = %+v, want trace_id=tr-multi-1 span_count=6", summary)
+	if summary.TraceID != "tr-multi-1" || summary.SpanCount != 250 {
+		t.Fatalf("summary = %+v, want trace_id=tr-multi-1 span_count=250", summary)
 	}
 	if got := pageHits.Load(); got != 3 {
 		t.Fatalf("observation page requests = %d, want 3", got)
@@ -800,8 +855,10 @@ func TestConnectLangfuseCHAndSecurityNonLeakage(t *testing.T) {
 func TestHandleLoadProgressEndpoint(t *testing.T) {
 	lfPub := synthCred("pub", "3011")
 	lfSec := synthCred("sec", "3022")
+	dataset := buildMockObservations("tr-prog-ui", 200)
 	page2Entered := make(chan struct{})
 	releasePage2 := make(chan struct{})
+	var page2Once sync.Once
 
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -811,13 +868,12 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 		case "/api/public/v2/observations":
 			w.WriteHeader(http.StatusNotFound)
 		case "/api/public/observations":
-			if r.URL.Query().Get("page") == "1" {
-				_, _ = w.Write([]byte(`{"data":[{"id":"o1","traceId":"tr-prog-ui","type":"SPAN","name":"s1","startTime":"2026-03-10T10:00:00Z","endTime":"2026-03-10T10:00:01Z"}],"meta":{"page":1,"limit":100,"totalItems":2,"totalPages":2}}`))
-				return
+			page, limit := parsePageAndLimit(r)
+			if page >= 2 {
+				page2Once.Do(func() { close(page2Entered) })
+				<-releasePage2
 			}
-			close(page2Entered)
-			<-releasePage2
-			_, _ = w.Write([]byte(`{"data":[{"id":"o2","traceId":"tr-prog-ui","type":"SPAN","name":"s2","startTime":"2026-03-10T10:00:01Z","endTime":"2026-03-10T10:00:02Z"}],"meta":{"page":2,"limit":100,"totalItems":2,"totalPages":2}}`))
+			writeSlicedObservations(w, dataset, page, limit)
 		default:
 			http.NotFound(w, r)
 		}
@@ -888,6 +944,16 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 	if loadRec.Code != http.StatusOK {
 		t.Fatalf("load status=%d body=%s", loadRec.Code, loadRec.Body.String())
 	}
+	var summary struct {
+		TraceID   string `json:"trace_id"`
+		SpanCount int    `json:"span_count"`
+	}
+	if err := json.Unmarshal(loadRec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if summary.TraceID != "tr-prog-ui" || summary.SpanCount != 200 {
+		t.Fatalf("summary = %+v, want trace_id=tr-prog-ui span_count=200", summary)
+	}
 
 	afterRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(afterRec, progReq)
@@ -895,7 +961,7 @@ func TestHandleLoadProgressEndpoint(t *testing.T) {
 	if err := json.Unmarshal(afterRec.Body.Bytes(), &after); err != nil {
 		t.Fatalf("decode final progress: %v", err)
 	}
-	if after.Active || after.Phase != "done" || after.Percent != 100 {
+	if after.Active || after.Phase != "done" || after.Percent != 100 || after.SpansFetched != 200 || after.TotalSpans != 200 {
 		t.Fatalf("expected completed progress snapshot, got %+v", after)
 	}
 }

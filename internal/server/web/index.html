@@ -29,6 +29,10 @@
         Upload JSONL
       </button>
       <input type="file" id="upload-input" class="hidden" accept=".jsonl,.json">
+      <button type="button" id="feedback-btn" class="btn btn-subtle" title="Report an issue or view local tool analytics">
+        <span id="feedback-dot" class="status-dot dot-error hidden" aria-hidden="true"></span>
+        <span>Feedback</span>
+      </button>
       <button type="button" id="theme-toggle" class="btn btn-icon" title="Toggle light or dark theme" aria-label="Toggle theme">
         Light
       </button>
@@ -410,6 +414,118 @@
       <div class="modal-footer">
         <span class="muted-hint">Credentials stay in this local 127.0.0.1 process — never sent to third parties or stored in browser storage.</span>
         <button type="button" id="connect-upload-btn" class="btn btn-subtle">Open Local JSONL…</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <span class="section-eyebrow">Local Diagnostics &amp; Usage</span>
+          <h2 id="feedback-modal-title" class="modal-title">Feedback &amp; Analytics</h2>
+        </div>
+        <button type="button" id="feedback-close" class="btn btn-icon" aria-label="Close feedback dialog" title="Close (Esc)">×</button>
+      </div>
+
+      <div id="feedback-tabs" class="connect-tabs" role="tablist" aria-label="Feedback and analytics tabs">
+        <button type="button" id="feedback-tab-report" class="seg-btn active" role="tab" aria-selected="true" data-feedback-tab="report">Report Issue</button>
+        <button type="button" id="feedback-tab-analytics" class="seg-btn" role="tab" aria-selected="false" data-feedback-tab="analytics">Tool Analytics</button>
+      </div>
+
+      <section id="feedback-panel-report" class="feedback-panel" role="tabpanel" aria-labelledby="feedback-tab-report">
+        <div id="report-crash-banner" class="connect-error hidden"></div>
+
+        <div class="feedback-section">
+          <div class="feedback-section-header">
+            <h3 class="panel-title">Recent Captured Events</h3>
+            <span id="report-events-count" class="muted-hint">0 events</span>
+          </div>
+          <div id="report-events-list" class="diag-events-list"></div>
+        </div>
+
+        <label class="form-field">
+          <span class="form-label">Notes (optional)</span>
+          <textarea id="report-note" class="sql-input report-note" rows="3" placeholder="What happened or what were you trying to do? Do not paste secrets or raw prompts."></textarea>
+        </label>
+
+        <div class="feedback-section">
+          <div class="feedback-section-header">
+            <h3 class="panel-title">Sanitized Diagnostic Bundle</h3>
+            <span id="report-preview-meta" class="mono-pill">0 B</span>
+          </div>
+          <pre id="report-preview" class="slice-output diag-preview" tabindex="0"></pre>
+        </div>
+
+        <div class="feedback-actions">
+          <div class="feedback-actions-left">
+            <button type="button" id="report-github-btn" class="btn btn-primary">Open GitHub Issue</button>
+            <button type="button" id="report-copy-btn" class="btn btn-subtle">Copy Report</button>
+            <button type="button" id="report-download-btn" class="btn btn-subtle">Download JSON</button>
+          </div>
+          <button type="button" id="report-clear-btn" class="btn btn-subtle">Clear Events</button>
+        </div>
+      </section>
+
+      <section id="feedback-panel-analytics" class="feedback-panel hidden" role="tabpanel" aria-labelledby="feedback-tab-analytics">
+        <div id="analytics-controls-bar" class="connect-status-bar">
+          <div class="analytics-toggle-wrap">
+            <label class="checkbox-label">
+              <input type="checkbox" id="analytics-enabled-chk">
+              <span>Record local CLI &amp; MCP tool usage</span>
+            </label>
+            <span id="analytics-env-badge" class="badge badge-warn hidden"></span>
+          </div>
+          <button type="button" id="analytics-clear-btn" class="btn btn-subtle">Clear History</button>
+        </div>
+
+        <div id="analytics-shared-notice" class="empty-state analytics-notice hidden">
+          Tool analytics are unavailable in shared multi-user mode.
+        </div>
+
+        <div id="analytics-dashboard" class="feedback-section">
+          <div id="analytics-kpis" class="analytics-kpis"></div>
+
+          <div class="feedback-section">
+            <div class="feedback-section-header">
+              <h3 class="panel-title">Tool Usage (All 10 Tools)</h3>
+              <span id="analytics-unused-meta" class="muted-hint"></span>
+            </div>
+            <div id="analytics-tools-list" class="analytics-tools-list"></div>
+          </div>
+
+          <div class="analytics-split">
+            <div class="feedback-section">
+              <h3 class="panel-title">Top Transitions</h3>
+              <div id="analytics-transitions-list" class="analytics-compact-list"></div>
+            </div>
+            <div class="feedback-section">
+              <h3 class="panel-title">Top Sequences</h3>
+              <div id="analytics-sequences-list" class="analytics-compact-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="analytics-share-section" class="feedback-section analytics-share-section">
+          <div class="feedback-section-header">
+            <h3 class="panel-title">Voluntary Share (Zero Auto-Telemetry)</h3>
+            <span id="analytics-preview-meta" class="mono-pill">0 B</span>
+          </div>
+          <p class="muted-hint analytics-share-hint">Contains only anonymized tool counts and sequences — zero trace IDs, zero prompts, zero file paths, and zero user or agent identity.</p>
+          <pre id="analytics-preview" class="slice-output diag-preview" tabindex="0"></pre>
+          <div class="feedback-actions">
+            <div class="feedback-actions-left">
+              <button type="button" id="analytics-github-btn" class="btn btn-primary">Share on GitHub</button>
+              <button type="button" id="analytics-copy-btn" class="btn btn-subtle">Copy JSON</button>
+              <button type="button" id="analytics-download-btn" class="btn btn-subtle">Download JSON</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="modal-footer">
+        <span class="muted-hint">Nothing is ever sent automatically — GitHub links open only when you click them.</span>
+        <button type="button" id="feedback-done-btn" class="btn btn-subtle">Close</button>
       </div>
     </div>
   </div>

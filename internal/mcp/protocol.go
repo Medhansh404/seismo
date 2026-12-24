@@ -67,11 +67,14 @@ type CallToolResult struct {
 
 // ServerConfig configures default trace sources and I/O for the stdio MCP server.
 type ServerConfig struct {
-	DefaultFile    string
-	DefaultBackend string
-	DefaultTraceID string
-	DefaultURL     string
-	Connector      ingest.Connector
-	IdleThreshold  time.Duration
-	Stderr         io.Writer
+	DefaultFile          string
+	DefaultBackend       string
+	DefaultTraceID       string
+	DefaultURL           string
+	Connector            ingest.Connector
+	IdleThreshold        time.Duration
+	Stderr               io.Writer
+	AnalyticsConfigDir   string
+	DiagnosticsConfigDir string
+	DisableAnalytics     bool
 }

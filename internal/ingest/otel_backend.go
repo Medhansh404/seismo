@@ -133,12 +133,53 @@ func (c *TempoConnector) FetchPayload(ctx context.Context, ref model.PayloadRef)
 		}
 		inBody, outBody := tempoExtractPayloadBodies(sp.attrs)
 		return RawPayload{
-			SpanID: spanID,
-			Input:  inBody,
-			Output: outBody,
+			SpanID:        spanID,
+			Input:         inBody,
+			Output:        outBody,
+			StatusMessage: strings.TrimSpace(sp.errSig),
 		}, nil
 	}
 	return RawPayload{}, fmt.Errorf("tempo: span %q not found in trace %q", spanID, traceID)
+}
+
+// FetchPayloads fetches each unique Tempo trace once and extracts all requested spans.
+func (c *TempoConnector) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	byTrace := make(map[string]map[string]struct{})
+	var traceOrder []string
+	for _, ref := range refs {
+		tid := strings.TrimSpace(ref.TraceID)
+		sid := strings.TrimSpace(ref.SpanID)
+		if tid == "" || sid == "" {
+			continue
+		}
+		if _, ok := byTrace[tid]; !ok {
+			byTrace[tid] = make(map[string]struct{})
+			traceOrder = append(traceOrder, tid)
+		}
+		byTrace[tid][sid] = struct{}{}
+	}
+
+	out := make(map[string]RawPayload, len(refs))
+	for _, tid := range traceOrder {
+		doc, err := c.tempoFetchTraceDoc(ctx, tid)
+		if err != nil {
+			return out, err
+		}
+		wanted := byTrace[tid]
+		for _, sp := range tempoExtractSpans(tid, doc) {
+			if _, ok := wanted[sp.spanID]; !ok {
+				continue
+			}
+			inBody, outBody := tempoExtractPayloadBodies(sp.attrs)
+			out[sp.spanID] = RawPayload{
+				SpanID:        sp.spanID,
+				Input:         inBody,
+				Output:        outBody,
+				StatusMessage: strings.TrimSpace(sp.errSig),
+			}
+		}
+	}
+	return out, nil
 }
 
 func (c *TempoConnector) tempoFetchTraceDoc(ctx context.Context, traceID string) (tempoTraceDocument, error) {
@@ -698,6 +739,13 @@ func (c *ClickHouseConnector) FetchHeaders(ctx context.Context, traceID string) 
 	return headers, nil
 }
 
+var (
+	_ BatchPayloadFetcher = (*TempoConnector)(nil)
+	_ BatchPayloadFetcher = (*ClickHouseConnector)(nil)
+)
+
+const chPayloadAttrKeysSQL = "'gen_ai.prompt','gen_ai.completion','gen_ai.input.messages','gen_ai.output.messages','input.value','output.value','llm.prompts','llm.completions','mlflow.spanInputs','mlflow.spanOutputs','exception.message','exception.stacktrace','tool.input','tool.output'"
+
 // FetchPayload lazily queries prompt/tool attributes for a single (traceID, spanID).
 func (c *ClickHouseConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error) {
 	traceID := strings.TrimSpace(ref.TraceID)
@@ -710,10 +758,10 @@ func (c *ClickHouseConnector) FetchPayload(ctx context.Context, ref model.Payloa
 	}
 
 	query := fmt.Sprintf(
-		"SELECT SpanId, "+
-			"mapFilter((k, v) -> k IN ('gen_ai.prompt','gen_ai.completion','gen_ai.input.messages','gen_ai.output.messages','input.value','output.value','llm.prompts','llm.completions','mlflow.spanInputs','mlflow.spanOutputs'), SpanAttributes) AS PayloadAttributes "+
+		"SELECT SpanId, StatusMessage, "+
+			"mapFilter((k, v) -> k IN (%s), SpanAttributes) AS PayloadAttributes "+
 			"FROM %s.%s WHERE TraceId = '%s' AND SpanId = '%s' LIMIT 1 FORMAT JSONEachRow",
-		c.database, c.table, traceID, spanID,
+		chPayloadAttrKeysSQL, c.database, c.table, traceID, spanID,
 	)
 
 	lines, err := c.chExecQuery(ctx, query)
@@ -728,12 +776,93 @@ func (c *ClickHouseConnector) FetchPayload(ctx context.Context, ref model.Payloa
 	if err := json.Unmarshal(lines[0], &row); err != nil {
 		return RawPayload{}, fmt.Errorf("clickhouse: decode payload row: %w", err)
 	}
-	inBody, outBody := tempoExtractPayloadBodies(row.PayloadAttributes)
+	return chBuildPayload(spanID, row.StatusMessage, row.PayloadAttributes), nil
+}
+
+// FetchPayloads queries all requested spans per validated trace_id in a single ClickHouse query.
+func (c *ClickHouseConnector) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	byTrace := make(map[string][]string)
+	seen := make(map[string]map[string]struct{})
+	var traceOrder []string
+	for _, ref := range refs {
+		tid := strings.TrimSpace(ref.TraceID)
+		sid := strings.TrimSpace(ref.SpanID)
+		if tid == "" || sid == "" {
+			continue
+		}
+		if err := chValidateIdent("trace_id", tid); err != nil {
+			return nil, err
+		}
+		if err := chValidateIdent("span_id", sid); err != nil {
+			return nil, err
+		}
+		if _, ok := byTrace[tid]; !ok {
+			traceOrder = append(traceOrder, tid)
+			seen[tid] = make(map[string]struct{})
+		}
+		if _, dup := seen[tid][sid]; dup {
+			continue
+		}
+		seen[tid][sid] = struct{}{}
+		byTrace[tid] = append(byTrace[tid], sid)
+	}
+
+	out := make(map[string]RawPayload, len(refs))
+	for _, tid := range traceOrder {
+		spanIDs := byTrace[tid]
+		quoted := make([]string, len(spanIDs))
+		for i, sid := range spanIDs {
+			quoted[i] = "'" + sid + "'"
+		}
+		query := fmt.Sprintf(
+			"SELECT SpanId, StatusMessage, "+
+				"mapFilter((k, v) -> k IN (%s), SpanAttributes) AS PayloadAttributes "+
+				"FROM %s.%s WHERE TraceId = '%s' AND SpanId IN (%s) FORMAT JSONEachRow",
+			chPayloadAttrKeysSQL, c.database, c.table, tid, strings.Join(quoted, ","),
+		)
+
+		lines, err := c.chExecQuery(ctx, query)
+		if err != nil {
+			return out, err
+		}
+		for _, line := range lines {
+			var row chPayloadRow
+			if err := json.Unmarshal(line, &row); err != nil {
+				return out, fmt.Errorf("clickhouse: decode payload row: %w", err)
+			}
+			if row.SpanID == "" {
+				continue
+			}
+			out[row.SpanID] = chBuildPayload(row.SpanID, row.StatusMessage, row.PayloadAttributes)
+		}
+	}
+	return out, nil
+}
+
+func chBuildPayload(spanID, statusMsg string, attrs map[string]string) RawPayload {
+	inBody, outBody := tempoExtractPayloadBodies(attrs)
+	if inBody == "" {
+		inBody = strings.TrimSpace(attrs["tool.input"])
+	}
+	if outBody == "" {
+		outBody = strings.TrimSpace(attrs["tool.output"])
+	}
+	var meta map[string]string
+	for _, k := range []string{"exception.message", "exception.stacktrace", "tool.input", "tool.output"} {
+		if v := strings.TrimSpace(attrs[k]); v != "" {
+			if meta == nil {
+				meta = make(map[string]string)
+			}
+			meta[k] = v
+		}
+	}
 	return RawPayload{
-		SpanID: spanID,
-		Input:  inBody,
-		Output: outBody,
-	}, nil
+		SpanID:        spanID,
+		Input:         inBody,
+		Output:        outBody,
+		Metadata:      meta,
+		StatusMessage: strings.TrimSpace(statusMsg),
+	}
 }
 
 func (c *ClickHouseConnector) chExecQuery(ctx context.Context, sql string) ([][]byte, error) {
@@ -861,5 +990,6 @@ type chSpanHeaderRow struct {
 
 type chPayloadRow struct {
 	SpanID            string            `json:"SpanId"`
+	StatusMessage     string            `json:"StatusMessage"`
 	PayloadAttributes map[string]string `json:"PayloadAttributes"`
 }

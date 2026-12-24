@@ -217,3 +217,35 @@ func TestMemoryStoreConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestMemoryStoreFetchPayloadsClonesFields(t *testing.T) {
+	store := NewMemoryStore(10, time.Hour)
+	raw := json.RawMessage(`{"k":"orig"}`)
+	store.AddSpans("t-batch", nil, map[string]RawPayload{
+		"s1": {SpanID: "s1", Input: "in1", StatusMessage: "err1", Metadata: map[string]string{"m": "1"}, RawJSON: raw},
+		"s2": {SpanID: "s2", Output: "out2"},
+	})
+
+	got, err := store.FetchPayloads(context.Background(), []model.PayloadRef{
+		{TraceID: "t-batch", SpanID: "s1"},
+		{TraceID: "t-batch", SpanID: "s2"},
+		{TraceID: "t-batch", SpanID: "missing"},
+	})
+	if err != nil {
+		t.Fatalf("FetchPayloads: %v", err)
+	}
+	if len(got) != 2 || got["s1"].StatusMessage != "err1" || got["s2"].Output != "out2" {
+		t.Fatalf("unexpected batch payloads: %+v", got)
+	}
+
+	got["s1"].Metadata["m"] = "mutated"
+	got["s1"].RawJSON[2] = 'X'
+
+	again, err := store.FetchPayloads(context.Background(), []model.PayloadRef{{TraceID: "t-batch", SpanID: "s1"}})
+	if err != nil {
+		t.Fatalf("second FetchPayloads: %v", err)
+	}
+	if again["s1"].Metadata["m"] != "1" || string(again["s1"].RawJSON) != `{"k":"orig"}` {
+		t.Fatalf("store payload mutated through caller slice: %+v", again["s1"])
+	}
+}

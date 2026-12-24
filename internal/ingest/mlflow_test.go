@@ -185,3 +185,38 @@ func TestMLflowConnectorHTTPErrors(t *testing.T) {
 		t.Fatalf("expected error for invalid base URL scheme")
 	}
 }
+
+func TestMLflowFetchPayloadsSingleTraceFetch(t *testing.T) {
+	t.Parallel()
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"trace": {"data": {"spans": [
+				{"context": {"trace_id": "tr-1", "span_id": "sp-1"}, "attributes": {"mlflow.spanInputs": "in-1", "mlflow.spanOutputs": "out-1"}},
+				{"context": {"trace_id": "tr-1", "span_id": "sp-2"}, "attributes": {"input.value": "in-2", "output.value": "out-2"}}
+			]}}
+		}`))
+	}))
+	defer srv.Close()
+
+	conn, err := NewMLflowConnector(MLflowConfig{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewMLflowConnector: %v", err)
+	}
+	got, err := conn.FetchPayloads(context.Background(), []model.PayloadRef{
+		{TraceID: "tr-1", SpanID: "sp-1"},
+		{TraceID: "tr-1", SpanID: "sp-2"},
+	})
+	if err != nil {
+		t.Fatalf("FetchPayloads: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 fetch per trace, got %d", hits)
+	}
+	if got["sp-1"].Input != "in-1" || got["sp-2"].Output != "out-2" {
+		t.Fatalf("unexpected batch payloads: %+v", got)
+	}
+}

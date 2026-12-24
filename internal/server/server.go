@@ -22,21 +22,25 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Medhansh404/seismo/internal/analytics"
+	"github.com/Medhansh404/seismo/internal/diagnostics"
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/model"
 	"github.com/Medhansh404/seismo/internal/profiler"
 )
 
 const (
-	defaultAddr          = "127.0.0.1:8787"
-	sessionCookieName    = "seismo_session"
-	defaultHotspotLimit  = 15
-	defaultFlowLimit     = 300
-	defaultFlameMaxNodes = 4000
-	defaultSliceMaxBytes = 4096
-	defaultSliceMaxLines = 80
-	maxUploadBytes       = 25 << 20
-	maxSQLBodyBytes      = 1 << 20
+	defaultAddr           = "127.0.0.1:8787"
+	sessionCookieName     = "seismo_session"
+	defaultHotspotLimit   = 15
+	defaultFlowLimit      = 300
+	defaultFlameMaxNodes  = 4000
+	defaultSliceMaxBytes  = 4096
+	defaultSliceMaxLines  = 80
+	defaultDescentLimit   = 5
+	defaultLookaheadCount = 5
+	maxUploadBytes        = 25 << 20
+	maxSQLBodyBytes       = 1 << 20
 )
 
 // Config configures the loopback-guarded HTTP UI server and JSON API.
@@ -74,6 +78,8 @@ type Server struct {
 	trace              *profiler.Trace
 	traceFile          string
 	connector          ingest.Connector
+	payloadCache       *ingest.PayloadCache
+	fileIndex          *ingest.PayloadFileIndex
 	connBaseURL        string
 	connHint           string
 	traceID            string
@@ -89,6 +95,9 @@ type Server struct {
 	cachedGraphRev    uint64
 	cachedErrors      []profiler.ErrorGroup
 	cachedErrorsRev   uint64
+
+	diagRing       *diagnostics.RingBuffer
+	analyticsStore *analytics.Store
 
 	handler http.Handler
 }
@@ -149,21 +158,26 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("load embedded web assets: %w", err)
 	}
 
+	configDir := strings.TrimSpace(cfg.ConfigDir)
 	s := &Server{
-		addr:          addr,
-		token:         token,
-		behindProxy:   cfg.BehindProxy,
-		allowedHost:   strings.TrimSpace(cfg.AllowedHost),
-		idleThreshold: cfg.IdleThreshold,
-		configDir:     strings.TrimSpace(cfg.ConfigDir),
-		onReady:       cfg.OnReady,
-		trace:         tr,
-		traceFile:     traceFile,
-		connector:     cfg.Connector,
-		connBaseURL:   strings.TrimSpace(cfg.ConnectorBaseURL),
-		connHint:      strings.TrimSpace(cfg.ConnectorHint),
-		traceID:       traceID,
-		traceRev:      1,
+		addr:           addr,
+		token:          token,
+		behindProxy:    cfg.BehindProxy,
+		allowedHost:    strings.TrimSpace(cfg.AllowedHost),
+		idleThreshold:  cfg.IdleThreshold,
+		configDir:      configDir,
+		onReady:        cfg.OnReady,
+		trace:          tr,
+		traceFile:      traceFile,
+		connector:      cfg.Connector,
+		payloadCache:   ingest.NewPayloadCache(0, 0),
+		fileIndex:      ingest.NewPayloadFileIndex(),
+		connBaseURL:    strings.TrimSpace(cfg.ConnectorBaseURL),
+		connHint:       strings.TrimSpace(cfg.ConnectorHint),
+		traceID:        traceID,
+		traceRev:       1,
+		diagRing:       diagnostics.NewRingBuffer(diagnostics.DefaultRingCapacity),
+		analyticsStore: analytics.NewStore(configDir),
 	}
 	s.handler = s.buildHandler(http.FileServer(http.FS(sub)))
 	return s, nil
@@ -211,11 +225,13 @@ func (s *Server) Start(ctx context.Context) error {
 
 	select {
 	case err := <-errCh:
+		s.payloadCache.Close()
 		return err
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		s.payloadCache.Close()
 		return <-errCh
 	}
 }
@@ -241,10 +257,16 @@ func (s *Server) buildHandler(staticHandler http.Handler) http.Handler {
 	mux.HandleFunc("/api/traces", s.handleListTraces)
 	mux.HandleFunc("/api/traces/load", s.handleLoadTrace)
 	mux.HandleFunc("/api/traces/progress", s.handleLoadProgress)
+	mux.HandleFunc("/api/diagnostics/bundle", s.handleDiagnosticsBundle)
+	mux.HandleFunc("/api/diagnostics/event", s.handleDiagnosticsEvent)
+	mux.HandleFunc("/api/diagnostics/clear", s.handleDiagnosticsClear)
+	mux.HandleFunc("/api/analytics/summary", s.handleAnalyticsSummary)
+	mux.HandleFunc("/api/analytics/settings", s.handleAnalyticsSettings)
+	mux.HandleFunc("/api/analytics/clear", s.handleAnalyticsClear)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.Handle("/", staticHandler)
 
-	return s.securityMiddleware(s.gzipMiddleware(mux))
+	return s.securityMiddleware(s.recoveryMiddleware(s.gzipMiddleware(s.diagStatusMiddleware(mux))))
 }
 
 func (s *Server) isSharedMode() bool {
@@ -528,17 +550,43 @@ func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id query parameter is required")
 		return
 	}
-	maxBytes, err := parseIntQuery(r, "max_bytes", defaultSliceMaxBytes)
+	toID := strings.TrimSpace(r.URL.Query().Get("to_id"))
+	before, err := parseNonNegIntQuery(r, "before", 0)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	maxLines, err := parseIntQuery(r, "max_lines", defaultSliceMaxLines)
+	after, err := parseNonNegIntQuery(r, "after", 0)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	offset, err := parseIntQuery(r, "offset", 0)
+	maxSpans, err := parseNonNegIntQuery(r, "max_spans", 0)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	maxTotalBytes, err := parseNonNegIntQuery(r, "max_total_bytes", 0)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	depth, err := parseNonNegIntQuery(r, "depth", profiler.DefaultDescentDepth)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	maxBytes, err := parseNonNegIntQuery(r, "max_bytes", defaultSliceMaxBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	maxLines, err := parseNonNegIntQuery(r, "max_lines", defaultSliceMaxLines)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := parseNonNegIntQuery(r, "offset", 0)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -559,6 +607,26 @@ func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
 	if tr == nil {
 		tr = &profiler.Trace{}
 	}
+	sliceOpts := ingest.SliceOptions{
+		MaxBytes:      maxBytes,
+		MaxLines:      maxLines,
+		OffsetBytes:   offset,
+		MaxTotalBytes: maxTotalBytes,
+		NoRedact:      noRedact,
+	}
+
+	if toID != "" || before > 0 || after > 0 {
+		s.handleSliceWindow(w, r, tr, traceFile, conn, traceID, profiler.WindowOptions{
+			SpanID:   id,
+			ToSpanID: toID,
+			Before:   before,
+			After:    after,
+			MaxSpans: maxSpans,
+		}, depth, sliceOpts)
+		return
+	}
+
+	totalStart := time.Now()
 	sp, ok := tr.SpanByID(id)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("span %q not found", id))
@@ -566,30 +634,249 @@ func (s *Server) handleSlice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	raw := ingest.RawPayload{SpanID: id}
+	var fetchMs int64
+	var cacheHits, cacheMisses, spansFetched int
 	if traceFile != "" {
-		if loaded, loadErr := ingest.LoadPayloadFromFile(traceFile, id); loadErr == nil {
-			raw = loaded
+		fetchStart := time.Now()
+		loaded, loadErr := s.fileIndex.LoadPayloads(traceFile, []string{id})
+		fetchMs = time.Since(fetchStart).Milliseconds()
+		if loadErr != nil {
+			writeJSONError(w, http.StatusBadGateway, loadErr.Error())
+			return
 		}
-	} else if conn != nil && (sp.Payload.Backend == "" || strings.EqualFold(sp.Payload.Backend, conn.Name())) {
-		ref := sp.Payload
-		if ref.SpanID == "" {
-			ref.SpanID = id
+		if p, found := loaded[id]; found {
+			raw = p
+			spansFetched = 1
 		}
-		if ref.TraceID == "" {
-			ref.TraceID = firstNonEmpty(sp.TraceID, traceID, tr.TraceID)
+	} else if canFetchFromConnector(conn, sp) {
+		ref := buildPayloadRef(sp, traceID, tr.TraceID)
+		fetchStart := time.Now()
+		payloads, fetchErrs, hits, misses := ingest.FetchPayloadWindow(r.Context(), conn, s.payloadCache, []model.PayloadRef{ref}, 1)
+		fetchMs = time.Since(fetchStart).Milliseconds()
+		cacheHits = hits
+		cacheMisses = misses
+		if fetchErr := fetchErrs[id]; fetchErr != nil {
+			writeJSONError(w, http.StatusBadGateway, fetchErr.Error())
+			return
 		}
-		if loaded, loadErr := conn.FetchPayload(r.Context(), ref); loadErr == nil {
-			raw = loaded
+		if p, found := payloads[id]; found {
+			raw = p
+			spansFetched = 1
 		}
 	}
 
-	sliced := ingest.SlicePayload(raw, ingest.SliceOptions{
-		MaxBytes:    maxBytes,
-		MaxLines:    maxLines,
-		OffsetBytes: offset,
-		NoRedact:    noRedact,
-	})
+	sliced := ingest.SlicePayload(raw, sliceOpts)
+	sliced.SpanName = sp.Name
+	sliced.SpanKind = string(sp.Kind)
+	sliced.Status = string(sp.Status)
+	sliced.ErrorSignature = sp.ErrorSignature
+	sliced.DurationMs = float64(sp.Duration().Microseconds()) / 1000.0
+	sliced.Tokens = sp.Tokens.Total()
+
+	if !sliced.HasContent() && depth > 0 {
+		desc, extraRedacted, dHits, dMisses, dFetched, dFetchMs := s.fetchDescendants(
+			r.Context(), tr, traceFile, conn, traceID, sp.SpanID, depth, nil, sliceOpts,
+		)
+		sliced.Descendants = desc
+		sliced.RedactedCount += extraRedacted
+		cacheHits += dHits
+		cacheMisses += dMisses
+		spansFetched += dFetched
+		fetchMs += dFetchMs
+	}
+
+	if sliced.Timing == nil {
+		sliced.Timing = &ingest.SliceTiming{}
+	}
+	sliced.Timing.FetchMs = fetchMs
+	sliced.Timing.CacheHits = cacheHits
+	sliced.Timing.CacheMisses = cacheMisses
+	sliced.Timing.SpansFetched = spansFetched
+	sliced.Timing.TotalMs = time.Since(totalStart).Milliseconds()
 	writeJSON(w, http.StatusOK, sliced)
+}
+
+func (s *Server) handleSliceWindow(
+	w http.ResponseWriter,
+	r *http.Request,
+	tr *profiler.Trace,
+	traceFile string,
+	conn ingest.Connector,
+	traceID string,
+	winOpts profiler.WindowOptions,
+	depth int,
+	sliceOpts ingest.SliceOptions,
+) {
+	totalStart := time.Now()
+	winStart := time.Now()
+	winSpec, err := profiler.SelectSpanWindow(tr, winOpts)
+	winSelectUs := time.Since(winStart).Microseconds()
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	var payloads map[string]ingest.RawPayload
+	var fetchErrs map[string]error
+	var fetchMs int64
+	var cacheHits, cacheMisses int
+
+	if traceFile != "" {
+		ids := make([]string, 0, len(winSpec.Spans))
+		for _, sp := range winSpec.Spans {
+			ids = append(ids, sp.SpanID)
+		}
+		fetchStart := time.Now()
+		loaded, loadErr := s.fileIndex.LoadPayloads(traceFile, ids)
+		fetchMs = time.Since(fetchStart).Milliseconds()
+		if loadErr != nil {
+			writeJSONError(w, http.StatusBadGateway, loadErr.Error())
+			return
+		}
+		payloads = loaded
+	} else if conn != nil {
+		refs := make([]model.PayloadRef, 0, len(winSpec.Spans))
+		for _, sp := range winSpec.Spans {
+			if canFetchFromConnector(conn, sp) {
+				refs = append(refs, buildPayloadRef(sp, traceID, tr.TraceID))
+			}
+		}
+		fetchStart := time.Now()
+		payloads, fetchErrs, cacheHits, cacheMisses = ingest.FetchPayloadWindow(r.Context(), conn, s.payloadCache, refs, 0)
+		fetchMs = time.Since(fetchStart).Milliseconds()
+	}
+
+	win := ingest.SliceWindow(winSpec.Spans, payloads, fetchErrs, sliceOpts)
+	win.AnchorSpanID = winSpec.AnchorSpanID
+	win.ToSpanID = winSpec.ToSpanID
+	win.TotalMatched = winSpec.TotalMatched
+	win.Truncated = win.Truncated || winSpec.Truncated
+	win.NextSpanID = winSpec.NextSpanID
+	win.PrevSpanID = winSpec.PrevSpanID
+
+	if depth > 0 {
+		inWindow := make(map[string]struct{}, len(winSpec.Spans))
+		for _, sp := range winSpec.Spans {
+			inWindow[sp.SpanID] = struct{}{}
+		}
+		for i := range win.Spans {
+			if win.Spans[i].HasContent() || win.Spans[i].FetchError != "" {
+				continue
+			}
+			desc, extraRedacted, dHits, dMisses, dFetched, dFetchMs := s.fetchDescendants(
+				r.Context(), tr, traceFile, conn, traceID, win.Spans[i].SpanID, depth, inWindow, sliceOpts,
+			)
+			win.Spans[i].Descendants = desc
+			win.RedactedCount += extraRedacted
+			cacheHits += dHits
+			cacheMisses += dMisses
+			win.Timing.SpansFetched += dFetched
+			fetchMs += dFetchMs
+		}
+	}
+
+	if conn != nil {
+		lookahead := profiler.SelectLookaheadSpans(tr, winSpec, defaultLookaheadCount)
+		if len(lookahead) > 0 {
+			refs := make([]model.PayloadRef, 0, len(lookahead))
+			for _, sp := range lookahead {
+				if canFetchFromConnector(conn, sp) {
+					refs = append(refs, buildPayloadRef(sp, traceID, tr.TraceID))
+				}
+			}
+			ingest.PrefetchAsync(conn, s.payloadCache, refs)
+		}
+	}
+
+	win.Timing.WindowSelectUs = winSelectUs
+	win.Timing.FetchMs = fetchMs
+	win.Timing.CacheHits = cacheHits
+	win.Timing.CacheMisses = cacheMisses
+	win.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+	writeJSON(w, http.StatusOK, win)
+}
+
+func (s *Server) fetchDescendants(
+	ctx context.Context,
+	tr *profiler.Trace,
+	traceFile string,
+	conn ingest.Connector,
+	traceID string,
+	spanID string,
+	depth int,
+	exclude map[string]struct{},
+	sliceOpts ingest.SliceOptions,
+) ([]ingest.PayloadSlice, int, int, int, int, int64) {
+	cands := profiler.SelectDescendants(tr, spanID, depth, defaultDescentLimit, exclude)
+	if len(cands) == 0 {
+		return nil, 0, 0, 0, 0, 0
+	}
+
+	var payloads map[string]ingest.RawPayload
+	var fetchMs int64
+	var cacheHits, cacheMisses int
+
+	if traceFile != "" {
+		ids := make([]string, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.Span.SpanID)
+		}
+		fetchStart := time.Now()
+		loaded, err := s.fileIndex.LoadPayloads(traceFile, ids)
+		fetchMs = time.Since(fetchStart).Milliseconds()
+		if err != nil {
+			return nil, 0, 0, 0, 0, fetchMs
+		}
+		payloads = loaded
+	} else if conn != nil {
+		refs := make([]model.PayloadRef, 0, len(cands))
+		for _, c := range cands {
+			if canFetchFromConnector(conn, c.Span) {
+				refs = append(refs, buildPayloadRef(c.Span, traceID, tr.TraceID))
+			}
+		}
+		fetchStart := time.Now()
+		payloads, _, cacheHits, cacheMisses = ingest.FetchPayloadWindow(ctx, conn, s.payloadCache, refs, 0)
+		fetchMs = time.Since(fetchStart).Milliseconds()
+	}
+
+	var out []ingest.PayloadSlice
+	var redactedCount int
+	for _, c := range cands {
+		raw, ok := payloads[c.Span.SpanID]
+		if !ok {
+			continue
+		}
+		child := ingest.SlicePayload(raw, sliceOpts)
+		if !child.HasContent() {
+			continue
+		}
+		child.SpanName = c.Span.Name
+		child.SpanKind = string(c.Span.Kind)
+		child.Status = string(c.Span.Status)
+		child.ErrorSignature = c.Span.ErrorSignature
+		child.DurationMs = float64(c.Span.Duration().Microseconds()) / 1000.0
+		child.Tokens = c.Span.Tokens.Total()
+		child.Depth = c.Depth
+		redactedCount += child.RedactedCount
+		out = append(out, child)
+	}
+	return out, redactedCount, cacheHits, cacheMisses, len(payloads), fetchMs
+}
+
+func canFetchFromConnector(conn ingest.Connector, sp model.SpanHeader) bool {
+	return conn != nil && (sp.Payload.Backend == "" || strings.EqualFold(sp.Payload.Backend, conn.Name()))
+}
+
+func buildPayloadRef(sp model.SpanHeader, serverTraceID, traceID string) model.PayloadRef {
+	ref := sp.Payload
+	if ref.SpanID == "" {
+		ref.SpanID = sp.SpanID
+	}
+	if ref.TraceID == "" {
+		ref.TraceID = firstNonEmpty(sp.TraceID, serverTraceID, traceID)
+	}
+	return ref
 }
 
 func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
@@ -1028,6 +1315,17 @@ func parseIntQuery(r *http.Request, key string, fallback int) (int, error) {
 	v, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("invalid integer for %q", key)
+	}
+	return v, nil
+}
+
+func parseNonNegIntQuery(r *http.Request, key string, fallback int) (int, error) {
+	v, err := parseIntQuery(r, key, fallback)
+	if err != nil {
+		return 0, err
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("%q must be non-negative", key)
 	}
 	return v, nil
 }

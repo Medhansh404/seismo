@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/mcp"
@@ -649,8 +650,13 @@ func TestPhase2SliceCommand(t *testing.T) {
 			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "Span: s-slice-1") || !strings.Contains(out, "--- INPUT ---") || !strings.Contains(out, "[REDACTED_API_KEY]") {
-			t.Fatalf("unexpected human slice output: %q", out)
+		if !strings.Contains(out, "[s-slice-1]") || !strings.Contains(out, "in:") || !strings.Contains(out, "[REDACTED_API_KEY]") {
+			t.Fatalf("unexpected compact slice output: %q", out)
+		}
+		for _, secret := range []string{apiKey, bearer, email} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("secret leaked in compact slice output")
+			}
 		}
 	})
 
@@ -1084,4 +1090,178 @@ func TestIngestPullPartialFetchNonZeroExitAndNoCache(t *testing.T) {
 	if !strings.Contains(lsOut.String(), "Cache is empty.") {
 		t.Fatalf("partial fetch must not populate cache, cache ls=%q", lsOut.String())
 	}
+}
+
+func TestSliceWindowDescentAndFileBackendParity(t *testing.T) {
+	secret := "sk-" + "proj-" + strings.Repeat("k", 24)
+	tracePath := filepath.Join(t.TempDir(), "window.jsonl")
+	records := []map[string]any{
+		{
+			"span_id": "sp-root", "trace_id": "tr-cli-win", "name": "root_wrap", "kind": "workflow",
+			"start_time": "2026-03-01T10:00:00Z", "end_time": "2026-03-01T10:00:10Z", "status": "ok",
+		},
+		{
+			"span_id": "sp-1", "parent_span_id": "sp-root", "trace_id": "tr-cli-win", "name": "step_1", "kind": "llm",
+			"start_time": "2026-03-01T10:00:01Z", "end_time": "2026-03-01T10:00:02Z", "status": "ok",
+			"input": "hello " + secret, "output": "resp 1",
+		},
+		{
+			"span_id": "sp-2", "parent_span_id": "sp-root", "trace_id": "tr-cli-win", "name": "step_2", "kind": "tool",
+			"start_time": "2026-03-01T10:00:03Z", "end_time": "2026-03-01T10:00:04Z", "status": "ok",
+			"input": "query 2", "output": "result 2",
+		},
+		{
+			"span_id": "sp-3", "parent_span_id": "sp-root", "trace_id": "tr-cli-win", "name": "step_3", "kind": "llm",
+			"start_time": "2026-03-01T10:00:05Z", "end_time": "2026-03-01T10:00:06Z", "status": "ok",
+			"input": "prompt 3", "output": "resp 3",
+		},
+	}
+	var buf bytes.Buffer
+	for _, rec := range records {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal rec: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(tracePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write window fixture: %v", err)
+	}
+
+	t.Run("around_compact_and_redacted", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"slice", "--file", tracePath, "--id", "sp-2", "--around", "1"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0 (stderr=%q)", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "window anchor=sp-2") || !strings.Contains(out, "[sp-1]") || !strings.Contains(out, "[sp-3]") {
+			t.Fatalf("unexpected compact window:\n%s", out)
+		}
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret leaked in compact window output")
+		}
+	})
+
+	t.Run("to_id_and_before_after_json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"slice", "--file", tracePath, "--id", "sp-1", "--to-id", "sp-3",
+			"--max-spans", "2", "--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0 (stderr=%q)", code, stderr.String())
+		}
+		var win ingest.PayloadWindow
+		if err := json.Unmarshal(stdout.Bytes(), &win); err != nil {
+			t.Fatalf("decode window json: %v\nraw=%s", err, stdout.String())
+		}
+		if win.AnchorSpanID != "sp-1" || win.ToSpanID != "sp-3" || !win.Truncated || len(win.Spans) != 2 {
+			t.Fatalf("unexpected range window: %+v", win)
+		}
+		if win.NextSpanID != "sp-3" || win.PrevSpanID != "sp-root" {
+			t.Fatalf("unexpected cursors prev=%q next=%q", win.PrevSpanID, win.NextSpanID)
+		}
+		if win.RedactedCount < 1 {
+			t.Fatalf("expected redacted_count >= 1, got %d", win.RedactedCount)
+		}
+	})
+
+	t.Run("depth_descent_and_disable", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"slice", "--file", tracePath, "--id", "sp-root", "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0 (stderr=%q)", code, stderr.String())
+		}
+		var got ingest.PayloadSlice
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("decode descent json: %v", err)
+		}
+		if len(got.Descendants) == 0 {
+			t.Fatalf("expected descendants attached for empty wrapper sp-root")
+		}
+		for _, d := range got.Descendants {
+			if strings.Contains(d.InputSlice, secret) {
+				t.Fatalf("secret leaked in descendant %s", d.SpanID)
+			}
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = Run([]string{"slice", "--file", tracePath, "--id", "sp-root", "--depth", "0", "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("depth=0 exit=%d want 0 (stderr=%q)", code, stderr.String())
+		}
+		var noDesc ingest.PayloadSlice
+		if err := json.Unmarshal(stdout.Bytes(), &noDesc); err != nil {
+			t.Fatalf("decode depth=0 json: %v", err)
+		}
+		if len(noDesc.Descendants) != 0 {
+			t.Fatalf("expected 0 descendants with --depth 0, got %d", len(noDesc.Descendants))
+		}
+	})
+
+	t.Run("file_plus_backend_remote_resolution", func(t *testing.T) {
+		t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-"+strings.Repeat("e", 16))
+		t.Setenv("LANGFUSE_SECRET_KEY", "sk-lf-"+strings.Repeat("f", 16))
+
+		headerFile := filepath.Join(t.TempDir(), "headers.jsonl")
+		headerRecs := []model.SpanHeader{
+			{
+				SpanID: "obs-a", TraceID: "tr-remote-1", Name: "step_a", Kind: model.SpanKindLLM,
+				StartTime: mustParseTime(t, "2026-03-01T10:00:00Z"), EndTime: mustParseTime(t, "2026-03-01T10:00:01Z"),
+				Status: model.SpanStatusOK, Payload: model.PayloadRef{Backend: "langfuse", TraceID: "tr-remote-1", SpanID: "obs-a"},
+			},
+			{
+				SpanID: "obs-b", TraceID: "tr-remote-1", Name: "step_b", Kind: model.SpanKindTool,
+				StartTime: mustParseTime(t, "2026-03-01T10:00:02Z"), EndTime: mustParseTime(t, "2026-03-01T10:00:03Z"),
+				Status: model.SpanStatusOK, Payload: model.PayloadRef{Backend: "langfuse", TraceID: "tr-remote-1", SpanID: "obs-b"},
+			},
+		}
+		if err := writeHeadersJSONL(headerFile, headerRecs); err != nil {
+			t.Fatalf("write headers: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/public/observations/obs-a":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "obs-a", "input": "remote in a " + secret, "output": "remote out a"})
+			case "/api/public/observations/obs-b":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "obs-b", "input": "remote in b", "output": "remote out b"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{
+			"slice", "--file", headerFile, "--backend", "langfuse", "--url", srv.URL,
+			"--id", "obs-a", "--after", "1", "--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit=%d want 0 (stderr=%q)", code, stderr.String())
+		}
+		var win ingest.PayloadWindow
+		if err := json.Unmarshal(stdout.Bytes(), &win); err != nil {
+			t.Fatalf("decode file+backend window: %v\nraw=%s", err, stdout.String())
+		}
+		if len(win.Spans) != 2 || win.Spans[0].OutputSlice != "remote out a" || win.Spans[1].OutputSlice != "remote out b" {
+			t.Fatalf("unexpected remote window spans: %+v", win.Spans)
+		}
+		if strings.Contains(win.Spans[0].InputSlice, secret) || win.RedactedCount < 1 {
+			t.Fatalf("expected redaction on file+backend remote slice: %+v", win.Spans[0])
+		}
+	})
+}
+
+func mustParseTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	tm, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatalf("parse time %q: %v", s, err)
+	}
+	return tm
 }

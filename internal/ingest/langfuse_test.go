@@ -783,3 +783,57 @@ func TestLangfuseConnectorHTTPError(t *testing.T) {
 		t.Fatal("expected error for empty spanID")
 	}
 }
+
+func TestLangfuseFetchPayloadNestedMetadataAndRawJSON(t *testing.T) {
+	pub, sec := lfTestKeys()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/observations/obs-nested":
+			_, _ = w.Write([]byte(`{
+				"id": "obs-nested",
+				"statusMessage": "rate limit hit",
+				"metadata": {
+					"attributes": {
+						"gen_ai.input.messages": [{"role":"user","content":"hello"}],
+						"gcp.vertex.agent.tool_response": {"ok":true,"rows":3}
+					},
+					"tags": ["prod", "v2"]
+				},
+				"events": [{"name":"exception","attributes":{"exception.message":"boom"}}]
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseConnector(LangfuseConfig{
+		BaseURL:    srv.URL,
+		PublicKey:  pub,
+		SecretKey:  sec,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseConnector: %v", err)
+	}
+	got, err := conn.FetchPayload(context.Background(), model.PayloadRef{SpanID: "obs-nested"})
+	if err != nil {
+		t.Fatalf("FetchPayload: %v", err)
+	}
+	if got.StatusMessage != "rate limit hit" {
+		t.Fatalf("StatusMessage = %q, want rate limit hit", got.StatusMessage)
+	}
+	if !strings.Contains(got.Input, "hello") {
+		t.Fatalf("expected nested metadata.attributes input fallback, got %q", got.Input)
+	}
+	if !strings.Contains(got.Output, `"rows":3`) {
+		t.Fatalf("expected nested metadata.attributes output fallback, got %q", got.Output)
+	}
+	if got.Metadata["attributes"] == "" || got.Metadata["tags"] != `["prod","v2"]` {
+		t.Fatalf("expected nested objects/arrays preserved in Metadata, got %+v", got.Metadata)
+	}
+	if !strings.Contains(string(got.RawJSON), `"exception.message":"boom"`) {
+		t.Fatalf("expected RawJSON to retain raw observation fields, got %s", string(got.RawJSON))
+	}
+}

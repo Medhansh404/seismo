@@ -72,10 +72,11 @@ type CachedConnector struct {
 }
 
 var (
-	_ Connector      = (*CachedConnector)(nil)
-	_ RemoteTriager  = (*CachedConnector)(nil)
-	_ WindowFetcher  = (*CachedConnector)(nil)
-	_ TraceEstimator = (*CachedConnector)(nil)
+	_ Connector           = (*CachedConnector)(nil)
+	_ BatchPayloadFetcher = (*CachedConnector)(nil)
+	_ RemoteTriager       = (*CachedConnector)(nil)
+	_ WindowFetcher       = (*CachedConnector)(nil)
+	_ TraceEstimator      = (*CachedConnector)(nil)
 )
 
 // NewCachedConnector creates a disk-cached decorator around inner.
@@ -124,6 +125,22 @@ func (c *CachedConnector) ListTraces(ctx context.Context, opts ListOptions) ([]T
 // FetchPayload delegates Zoom 3 payload loading directly without caching payloads on disk.
 func (c *CachedConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error) {
 	return c.inner.FetchPayload(ctx, ref)
+}
+
+// FetchPayloads forwards batched payload loads without persisting payloads to disk.
+func (c *CachedConnector) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	if bf, ok := c.inner.(BatchPayloadFetcher); ok {
+		return bf.FetchPayloads(ctx, refs)
+	}
+	payloads, fetchErrs, _, _ := FetchPayloadWindow(ctx, c.inner, nil, refs, 0)
+	var firstErr error
+	for _, ref := range refs {
+		if err := fetchErrs[ref.SpanID]; err != nil {
+			firstErr = err
+			break
+		}
+	}
+	return payloads, firstErr
 }
 
 // TriageRemote forwards remote triage when supported by the wrapped connector.

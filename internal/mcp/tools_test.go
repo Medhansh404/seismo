@@ -3,9 +3,12 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,9 +225,17 @@ func TestMCPAllToolsAndDefaultInheritance(t *testing.T) {
 		"sp-1": {SpanID: "sp-1", Input: "hello input", Output: "hello output"},
 	})
 	dc := NewDispatcher(ServerConfig{Connector: store, DefaultTraceID: "tr-mem"})
+	defer dc.Close()
 	res = dc.Call(ctx, "slice", mustJSON(t, map[string]any{"span_id": "sp-1"}))
 	if res.IsError {
-		t.Fatalf("slice via connector failed: %s", res.Content[0].Text)
+		t.Fatalf("slice compact via connector failed: %s", res.Content[0].Text)
+	}
+	if !strings.Contains(res.Content[0].Text, "[sp-1]") || !strings.Contains(res.Content[0].Text, "hello input") {
+		t.Fatalf("unexpected compact connector slice: %s", res.Content[0].Text)
+	}
+	res = dc.Call(ctx, "slice", mustJSON(t, map[string]any{"span_id": "sp-1", "format": "json"}))
+	if res.IsError {
+		t.Fatalf("slice json via connector failed: %s", res.Content[0].Text)
 	}
 	var sliced ingest.PayloadSlice
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &sliced); err != nil {
@@ -241,9 +252,25 @@ func TestMCPSliceDefaultRedaction(t *testing.T) {
 	tmpFile := writeSyntheticPayloadTrace(t, "auth="+dummyKey+" user="+dummyEmail, "ok "+dummyKey)
 
 	d := NewDispatcher(ServerConfig{DefaultFile: tmpFile})
-	res := d.Call(context.Background(), "slice", mustJSON(t, map[string]any{"span_id": "sp-payload"}))
+	defer d.Close()
+
+	// Default compact mode is readable and redacted.
+	resCompact := d.Call(context.Background(), "slice", mustJSON(t, map[string]any{"span_id": "sp-payload"}))
+	if resCompact.IsError {
+		t.Fatalf("slice compact failed: %s", resCompact.Content[0].Text)
+	}
+	compactText := resCompact.Content[0].Text
+	if !strings.Contains(compactText, "[sp-payload]") || !strings.Contains(compactText, "[REDACTED_API_KEY]") {
+		t.Fatalf("expected compact redacted output, got: %s", compactText)
+	}
+	if strings.Contains(compactText, dummyKey) || strings.Contains(compactText, dummyEmail) {
+		t.Fatalf("synthetic secret leaked in compact slice: %s", compactText)
+	}
+
+	// JSON mode returns structured PayloadSlice with redaction.
+	res := d.Call(context.Background(), "slice", mustJSON(t, map[string]any{"span_id": "sp-payload", "format": "json"}))
 	if res.IsError {
-		t.Fatalf("slice failed: %s", res.Content[0].Text)
+		t.Fatalf("slice json failed: %s", res.Content[0].Text)
 	}
 	var redacted ingest.PayloadSlice
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &redacted); err != nil {
@@ -264,6 +291,7 @@ func TestMCPSliceDefaultRedaction(t *testing.T) {
 		"span_id":   "sp-payload",
 		"no_redact": true,
 		"max_bytes": 64,
+		"format":    "json",
 	}))
 	if resRaw.IsError {
 		t.Fatalf("slice no_redact failed: %s", resRaw.Content[0].Text)
@@ -349,4 +377,232 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 		t.Fatalf("marshal args: %v", err)
 	}
 	return b
+}
+
+type countingConnector struct {
+	store      *ingest.MemoryStore
+	fetchCalls atomic.Int64
+}
+
+func (c *countingConnector) Name() string { return c.store.Name() }
+
+func (c *countingConnector) ListTraces(ctx context.Context, opts ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return c.store.ListTraces(ctx, opts)
+}
+
+func (c *countingConnector) FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error) {
+	return c.store.FetchHeaders(ctx, traceID)
+}
+
+func (c *countingConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (ingest.RawPayload, error) {
+	c.fetchCalls.Add(1)
+	return c.store.FetchPayload(ctx, ref)
+}
+
+func writeMultiSpanTrace(t *testing.T, secret string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "multi.jsonl")
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	records := []map[string]any{
+		{
+			"span_id": "sp-root", "trace_id": "tr-win", "name": "workflow_root", "kind": "workflow",
+			"start_time": base.Format(time.RFC3339), "end_time": base.Add(10 * time.Second).Format(time.RFC3339),
+			"status": "ok",
+		},
+		{
+			"span_id": "sp-1", "parent_span_id": "sp-root", "trace_id": "tr-win", "name": "step_1", "kind": "llm",
+			"start_time": base.Add(1 * time.Second).Format(time.RFC3339), "end_time": base.Add(2 * time.Second).Format(time.RFC3339),
+			"status": "ok", "tokens": map[string]any{"input": 50, "output": 10},
+			"input": "prompt 1 " + secret, "output": "answer 1",
+		},
+		{
+			"span_id": "sp-2", "parent_span_id": "sp-root", "trace_id": "tr-win", "name": "step_2", "kind": "tool",
+			"start_time": base.Add(3 * time.Second).Format(time.RFC3339), "end_time": base.Add(4 * time.Second).Format(time.RFC3339),
+			"status": "ok", "input": "tool query 2", "output": "tool result 2",
+		},
+		{
+			"span_id": "sp-3", "parent_span_id": "sp-root", "trace_id": "tr-win", "name": "step_3", "kind": "llm",
+			"start_time": base.Add(5 * time.Second).Format(time.RFC3339), "end_time": base.Add(6 * time.Second).Format(time.RFC3339),
+			"status": "error", "error_signature": "rate_limit",
+			"input": "prompt 3", "output": "error 3",
+		},
+		{
+			"span_id": "sp-4", "parent_span_id": "sp-root", "trace_id": "tr-win", "name": "step_4", "kind": "llm",
+			"start_time": base.Add(7 * time.Second).Format(time.RFC3339), "end_time": base.Add(8 * time.Second).Format(time.RFC3339),
+			"status": "ok", "input": "prompt 4", "output": "answer 4",
+		},
+	}
+	var lines []byte
+	for _, rec := range records {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal record: %v", err)
+		}
+		lines = append(lines, b...)
+		lines = append(lines, '\n')
+	}
+	if err := os.WriteFile(path, lines, 0o600); err != nil {
+		t.Fatalf("write multi trace: %v", err)
+	}
+	return path
+}
+
+func TestMCPSliceWindowRangeAndDescent(t *testing.T) {
+	ctx := context.Background()
+	secret := "sk-" + "proj-" + strings.Repeat("m", 24)
+	traceFile := writeMultiSpanTrace(t, secret)
+	d := NewDispatcher(ServerConfig{DefaultFile: traceFile})
+	defer d.Close()
+
+	// Window around sp-2 (before=1, after=1) in compact and json modes.
+	resCompact := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "sp-2", "before": 1, "after": 1,
+	}))
+	if resCompact.IsError {
+		t.Fatalf("window compact failed: %s", resCompact.Content[0].Text)
+	}
+	out := resCompact.Content[0].Text
+	if !strings.Contains(out, "window anchor=sp-2") || !strings.Contains(out, "[sp-1]") || !strings.Contains(out, "[sp-3]") {
+		t.Fatalf("unexpected window compact output:\n%s", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("secret leaked in compact window output")
+	}
+
+	resJSON := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "sp-1", "to_span": "sp-4", "max_spans": 2, "format": "json",
+	}))
+	if resJSON.IsError {
+		t.Fatalf("range json failed: %s", resJSON.Content[0].Text)
+	}
+	var win ingest.PayloadWindow
+	if err := json.Unmarshal([]byte(resJSON.Content[0].Text), &win); err != nil {
+		t.Fatalf("decode window json: %v", err)
+	}
+	if win.AnchorSpanID != "sp-1" || win.ToSpanID != "sp-4" || !win.Truncated || len(win.Spans) != 2 {
+		t.Fatalf("unexpected range window: %+v", win)
+	}
+	if win.NextSpanID != "sp-3" || win.PrevSpanID != "sp-root" {
+		t.Fatalf("unexpected cursors prev=%q next=%q", win.PrevSpanID, win.NextSpanID)
+	}
+	if win.Timing.TokensEst <= 0 || win.RedactedCount < 1 {
+		t.Fatalf("expected tokens_est>0 and redaction, got timing=%+v redacted=%d", win.Timing, win.RedactedCount)
+	}
+
+	// Single-span child descent on empty wrapper sp-root (default depth=3 vs depth=0).
+	resDesc := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "sp-root", "format": "json",
+	}))
+	if resDesc.IsError {
+		t.Fatalf("descent slice failed: %s", resDesc.Content[0].Text)
+	}
+	var rootSlice ingest.PayloadSlice
+	if err := json.Unmarshal([]byte(resDesc.Content[0].Text), &rootSlice); err != nil {
+		t.Fatalf("decode root slice: %v", err)
+	}
+	if len(rootSlice.Descendants) == 0 {
+		t.Fatalf("expected substantive descendants attached for empty wrapper sp-root")
+	}
+	for _, desc := range rootSlice.Descendants {
+		if strings.Contains(desc.InputSlice, secret) {
+			t.Fatalf("secret leaked in descendant %s", desc.SpanID)
+		}
+	}
+
+	zero := 0
+	resNoDesc := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "sp-root", "depth": zero, "format": "json",
+	}))
+	if resNoDesc.IsError {
+		t.Fatalf("depth=0 slice failed: %s", resNoDesc.Content[0].Text)
+	}
+	var rootNoDesc ingest.PayloadSlice
+	if err := json.Unmarshal([]byte(resNoDesc.Content[0].Text), &rootNoDesc); err != nil {
+		t.Fatalf("decode depth=0 slice: %v", err)
+	}
+	if len(rootNoDesc.Descendants) != 0 {
+		t.Fatalf("expected 0 descendants when depth=0, got %d", len(rootNoDesc.Descendants))
+	}
+}
+
+func TestMCPSliceSlidingWindowCacheAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	store := ingest.NewMemoryStore(8, time.Hour)
+	base := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	var headers []model.SpanHeader
+	payloads := make(map[string]ingest.RawPayload)
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("s-%02d", i)
+		headers = append(headers, model.SpanHeader{
+			SpanID:    id,
+			TraceID:   "tr-slide",
+			Name:      "step_" + id,
+			Kind:      model.SpanKindLLM,
+			StartTime: base.Add(time.Duration(i) * time.Second),
+			EndTime:   base.Add(time.Duration(i)*time.Second + 500*time.Millisecond),
+			Status:    model.SpanStatusOK,
+		})
+		payloads[id] = ingest.RawPayload{
+			SpanID: id,
+			Input:  "input for " + id,
+			Output: "output for " + id,
+		}
+	}
+	store.AddSpans("tr-slide", headers, payloads)
+	cc := &countingConnector{store: store}
+	d := NewDispatcher(ServerConfig{Connector: cc, DefaultTraceID: "tr-slide"})
+	defer d.Close()
+
+	// First window fetches s-00..s-02 and triggers lookahead prefetch.
+	res1 := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "s-01", "before": 1, "after": 1, "format": "json",
+	}))
+	if res1.IsError {
+		t.Fatalf("first window failed: %s", res1.Content[0].Text)
+	}
+	var w1 ingest.PayloadWindow
+	if err := json.Unmarshal([]byte(res1.Content[0].Text), &w1); err != nil {
+		t.Fatalf("decode w1: %v", err)
+	}
+	if w1.Timing.CacheMisses != 3 {
+		t.Fatalf("expected 3 cache misses on cold window, got %d", w1.Timing.CacheMisses)
+	}
+
+	// Overlapping slide s-01..s-03 should see cache hits from s-01/s-02 (and possibly prefetched s-03).
+	res2 := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+		"span_id": "s-02", "before": 1, "after": 1, "format": "json",
+	}))
+	if res2.IsError {
+		t.Fatalf("second window failed: %s", res2.Content[0].Text)
+	}
+	var w2 ingest.PayloadWindow
+	if err := json.Unmarshal([]byte(res2.Content[0].Text), &w2); err != nil {
+		t.Fatalf("decode w2: %v", err)
+	}
+	if w2.Timing.CacheHits < 2 {
+		t.Fatalf("expected >= 2 cache hits on overlapping slide, got %+v", w2.Timing)
+	}
+
+	// Concurrent multi-site slice calls under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan string, 16)
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("s-%02d", i)
+		wg.Add(1)
+		go func(spanID string) {
+			defer wg.Done()
+			r := d.Call(ctx, "slice", mustJSON(t, map[string]any{
+				"span_id": spanID, "before": 1, "after": 1,
+			}))
+			if r.IsError {
+				errCh <- fmt.Sprintf("span %s error: %s", spanID, r.Content[0].Text)
+			}
+		}(id)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
 }

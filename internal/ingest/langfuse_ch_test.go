@@ -463,3 +463,68 @@ func TestLangfuseCHFetchPayloadAndGrantError(t *testing.T) {
 		t.Fatalf("err = %v, want clear column-level GRANT error", err)
 	}
 }
+
+func TestLangfuseCHFetchPayloadsBatchAndStatusMessage(t *testing.T) {
+	var dataQueries atomic.Int32
+	var denyGrant atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawSQL, _ := io.ReadAll(r.Body)
+		sql := string(rawSQL)
+		if strings.HasPrefix(sql, "DESCRIBE TABLE") {
+			_, _ = io.WriteString(w, lfchDescribeRows()+`{"name":"status_message","type":"String"}`+"\n")
+			return
+		}
+		dataQueries.Add(1)
+		if denyGrant.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "ACCESS_DENIED: Not enough privileges")
+			return
+		}
+		if !strings.Contains(sql, "status_message") || !strings.Contains(sql, "id IN (") {
+			t.Errorf("unexpected batch SQL: %s", sql)
+		}
+		if r.URL.Query().Get("param_tid") != "tr-b" || r.URL.Query().Get("param_sid_0") != "sp-1" || r.URL.Query().Get("param_sid_1") != "sp-2" {
+			t.Errorf("unexpected bound params: %v", r.URL.Query())
+		}
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`{"id":"sp-1","input":"old-in","output":"old-out","metadata":{"v":1},"status_message":"","event_ts":"2026-03-01 00:00:01.000"}`,
+			`{"id":"sp-1","input":"new-in","output":"new-out","metadata":{"v":2,"nested":{"k":"val"}},"status_message":"ok","event_ts":"2026-03-01 00:00:02.000"}`,
+			`{"id":"sp-2","input":"p2","output":"o2","metadata":{},"status_message":"timeout","event_ts":"2026-03-01 00:00:03.000"}`,
+		}, "\n")+"\n")
+	}))
+	defer srv.Close()
+
+	conn, err := NewLangfuseCHConnector(LangfuseCHConfig{
+		BaseURL:    srv.URL,
+		ProjectID:  "proj-b",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewLangfuseCHConnector: %v", err)
+	}
+
+	got, err := conn.FetchPayloads(context.Background(), []model.PayloadRef{
+		{TraceID: "tr-b", SpanID: "sp-1"},
+		{TraceID: "tr-b", SpanID: "sp-2"},
+		{TraceID: "tr-b", SpanID: "sp-1"},
+	})
+	if err != nil {
+		t.Fatalf("FetchPayloads: %v", err)
+	}
+	if dataQueries.Load() != 1 {
+		t.Fatalf("expected 1 batch query per trace, got %d", dataQueries.Load())
+	}
+	if got["sp-1"].Input != "new-in" || got["sp-1"].Metadata["nested"] != `{"k":"val"}` || got["sp-1"].StatusMessage != "ok" {
+		t.Fatalf("unexpected sp-1 payload: %+v", got["sp-1"])
+	}
+	if got["sp-2"].StatusMessage != "timeout" || !strings.Contains(string(got["sp-2"].RawJSON), `"status_message":"timeout"`) {
+		t.Fatalf("unexpected sp-2 payload: %+v", got["sp-2"])
+	}
+
+	denyGrant.Store(true)
+	_, err = conn.FetchPayloads(context.Background(), []model.PayloadRef{{TraceID: "tr-b", SpanID: "sp-1"}})
+	if err == nil || !strings.Contains(err.Error(), "column-level GRANT") {
+		t.Fatalf("err = %v, want column-level GRANT error", err)
+	}
+}

@@ -11,7 +11,7 @@ LDFLAGS := -s -w \
 	-X $(MODULE)/internal/version.Commit=$(COMMIT) \
 	-X $(MODULE)/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: build test test-race vet fmt-check check docker clean
+.PHONY: build test test-race bench vet fmt-check check docker clean
 
 build:
 	@mkdir -p bin
@@ -22,6 +22,9 @@ test:
 
 test-race:
 	go test -race -cover ./...
+
+bench:
+	go test -bench=. -benchmem ./internal/profiler ./internal/ingest
 
 vet:
 	go vet ./...

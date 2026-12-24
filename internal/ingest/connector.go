@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -32,32 +33,82 @@ type TraceMeta struct {
 
 // RawPayload holds unredacted input/output bodies fetched lazily at Zoom 3.
 type RawPayload struct {
-	SpanID   string            `json:"span_id"`
-	Input    string            `json:"input,omitempty"`
-	Output   string            `json:"output,omitempty"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	SpanID        string            `json:"span_id"`
+	Input         string            `json:"input,omitempty"`
+	Output        string            `json:"output,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+	StatusMessage string            `json:"status_message,omitempty"`
+	RawJSON       json.RawMessage   `json:"-"`
 }
 
 // SliceOptions bounds and optionally disables default redaction for Zoom 3 slices.
 type SliceOptions struct {
-	MaxBytes    int
-	MaxLines    int
-	OffsetBytes int
-	NoRedact    bool
-	Redactor    *redact.Redactor
+	MaxBytes      int
+	MaxLines      int
+	OffsetBytes   int
+	MaxTotalBytes int
+	NoRedact      bool
+	Redactor      *redact.Redactor
+}
+
+// SliceTiming reports latency, cache, and token estimates for Zoom 3 slicing.
+type SliceTiming struct {
+	WindowSelectUs int64 `json:"window_select_us,omitempty"`
+	FetchMs        int64 `json:"fetch_ms,omitempty"`
+	ExtractUs      int64 `json:"extract_us,omitempty"`
+	RedactUs       int64 `json:"redact_us,omitempty"`
+	TotalMs        int64 `json:"total_ms,omitempty"`
+	CacheHits      int   `json:"cache_hits,omitempty"`
+	CacheMisses    int   `json:"cache_misses,omitempty"`
+	SpansFetched   int   `json:"spans_fetched,omitempty"`
+	TokensEst      int   `json:"tokens_est,omitempty"`
 }
 
 // PayloadSlice is the bounded, redacted Zoom 3 output returned to CLI, MCP, or UI.
 type PayloadSlice struct {
-	SpanID           string `json:"span_id"`
-	InputSlice       string `json:"input_slice,omitempty"`
-	OutputSlice      string `json:"output_slice,omitempty"`
-	InputTruncated   bool   `json:"input_truncated"`
-	OutputTruncated  bool   `json:"output_truncated"`
-	InputTotalBytes  int    `json:"input_total_bytes"`
-	OutputTotalBytes int    `json:"output_total_bytes"`
-	RedactedCount    int    `json:"redacted_count"`
-	Redacted         bool   `json:"redacted"`
+	SpanID           string         `json:"span_id"`
+	SpanName         string         `json:"span_name,omitempty"`
+	SpanKind         string         `json:"span_kind,omitempty"`
+	Status           string         `json:"status,omitempty"`
+	ErrorSignature   string         `json:"error_signature,omitempty"`
+	DurationMs       float64        `json:"duration_ms,omitempty"`
+	Tokens           int64          `json:"tokens,omitempty"`
+	Depth            int            `json:"depth,omitempty"`
+	ThinkingSlice    string         `json:"thinking_slice,omitempty"`
+	InputSlice       string         `json:"input_slice,omitempty"`
+	OutputSlice      string         `json:"output_slice,omitempty"`
+	ErrorSlice       string         `json:"error_slice,omitempty"`
+	MetadataSlice    string         `json:"metadata_slice,omitempty"`
+	InputTruncated   bool           `json:"input_truncated"`
+	OutputTruncated  bool           `json:"output_truncated"`
+	InputTotalBytes  int            `json:"input_total_bytes"`
+	OutputTotalBytes int            `json:"output_total_bytes"`
+	RedactedCount    int            `json:"redacted_count"`
+	Redacted         bool           `json:"redacted"`
+	ExtractedPaths   []string       `json:"extracted_paths,omitempty"`
+	Note             string         `json:"note,omitempty"`
+	FetchError       string         `json:"fetch_error,omitempty"`
+	Descendants      []PayloadSlice `json:"descendants,omitempty"`
+	Timing           *SliceTiming   `json:"timing,omitempty"`
+}
+
+// HasContent reports whether the slice contains any extracted payload signal.
+func (p PayloadSlice) HasContent() bool {
+	return p.ThinkingSlice != "" || p.InputSlice != "" || p.OutputSlice != "" || p.ErrorSlice != "" || p.MetadataSlice != ""
+}
+
+// PayloadWindow holds an ordered window of Zoom 3 payload slices with cursors and timing.
+type PayloadWindow struct {
+	AnchorSpanID  string         `json:"anchor_span_id,omitempty"`
+	ToSpanID      string         `json:"to_span_id,omitempty"`
+	Spans         []PayloadSlice `json:"spans"`
+	TotalMatched  int            `json:"total_matched"`
+	Truncated     bool           `json:"truncated,omitempty"`
+	NextSpanID    string         `json:"next_span_id,omitempty"`
+	PrevSpanID    string         `json:"prev_span_id,omitempty"`
+	Redacted      bool           `json:"redacted"`
+	RedactedCount int            `json:"redacted_count"`
+	Timing        SliceTiming    `json:"timing"`
 }
 
 // Connector defines the read-only Header-First ingestion contract across backends.
@@ -66,6 +117,11 @@ type Connector interface {
 	ListTraces(ctx context.Context, opts ListOptions) ([]TraceMeta, error)
 	FetchHeaders(ctx context.Context, traceID string) ([]model.SpanHeader, error)
 	FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error)
+}
+
+// BatchPayloadFetcher fetches multiple span payloads in a single backend call.
+type BatchPayloadFetcher interface {
+	FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error)
 }
 
 // RemoteTriageOptions configures server-side Zoom 0 push-down aggregation.

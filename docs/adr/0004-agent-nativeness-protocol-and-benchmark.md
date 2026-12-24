@@ -29,7 +29,7 @@ Every profiling capability in `seismo` is exposed with **1:1 functional parity**
 | `graph` | Zoom 1 | Compressed weighted state-transition graph (`StateEdge`) collapsing loops and repeated transitions. |
 | `diff` | Zoom 0–1 | Structural regression diff between two runs or episodes (tokens, cost, p95 latency, cache hit ratio, state-graph deltas). |
 | `span` | Zoom 2 | Structural `SpanHeader` detail and parent/child/sibling neighborhood for a target span (no raw payload). |
-| `slice` | Zoom 3 | Line- and byte-bounded, PII/secret-redacted payload slice or diff for a culprit span via lazy `PayloadRef`. |
+| `slice` | Zoom 3 | Compact readable (or `format=json`), bounded, PII/secret-redacted payload slice for one span, a `before`/`after` window, or a `[span_id .. to_span]` range (`max_spans`, `depth`) with recursive extraction and child descent via lazy `PayloadRef`. |
 | `sql` | Zoom 1–2 | Read-only analytical SQL query over `SpanHeader` metadata tables without loading raw payload blobs. |
 
 Maintaining parity ensures that coding agents operating in shell-only environments (CLI) and MCP-enabled environments get identical progressive-disclosure ergonomics, token efficiency, and redaction guarantees.
@@ -40,7 +40,7 @@ Token efficiency is treated as a hard architectural invariant, enforced by autom
 
 - **MCP Tool Schema Budget (`< 1,000` tokens total)**: The combined token count of all `seismo` MCP tool names, descriptions, and JSON Schema parameter definitions MUST stay strictly under **1,000 tokens**. Descriptions are terse, unambiguous, and avoid redundant prose.
 - **Zoom 0 Digest Budget (`<= 300` tokens, zero raw prompt text)**: The `triage` output MUST fit within **300 tokens** and contain **zero** raw prompt, completion, or tool-body text. It provides only structural metrics, idle-gap summaries, episode counts, and `AnomalyBookmark` pointers so the agent can decide which Zoom 1/2/3 tool to call next.
-- **Bounded Zoom 3 Slices**: `slice` enforces explicit line and byte caps by default so a single misbehaving 2 MB tool output can never flood an agent's context window.
+- **Bounded Zoom 3 Slices**: `slice` defaults to compact readable output (`format=json` opt-in) to avoid escaped JSON-in-JSON overhead, supports multi-span window/range slicing (`to_span`, `before`, `after`, `max_spans`, `depth`) with recursive extraction and priority-ordered child-span descent, and enforces explicit line, span-count, and total-byte caps so a misbehaving payload can never flood an agent's context window. Per-call latency and token footprint are benchmarked alongside the `< 1,000`-token 10-tool MCP schema budget.
 
 ### 3. Reproducible Agent-Nativeness Evaluation & Ablation Suite (`eval/`)
 

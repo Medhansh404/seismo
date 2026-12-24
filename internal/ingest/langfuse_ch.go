@@ -24,9 +24,10 @@ const lfchDefaultMaxBodyBytes int64 = 256 << 20
 var lfchRequiredObservationCols = []string{"id", "trace_id", "project_id", "type", "start_time"}
 
 var (
-	_ Connector     = (*LangfuseCHConnector)(nil)
-	_ RemoteTriager = (*LangfuseCHConnector)(nil)
-	_ WindowFetcher = (*LangfuseCHConnector)(nil)
+	_ Connector           = (*LangfuseCHConnector)(nil)
+	_ BatchPayloadFetcher = (*LangfuseCHConnector)(nil)
+	_ RemoteTriager       = (*LangfuseCHConnector)(nil)
+	_ WindowFetcher       = (*LangfuseCHConnector)(nil)
 )
 
 // LangfuseCHConfig configures a read-only ClickHouse connector for self-hosted Langfuse v3+.
@@ -42,15 +43,16 @@ type LangfuseCHConfig struct {
 
 // LangfuseCHConnector queries Langfuse v3+ ClickHouse tables directly over read-only HTTP.
 type LangfuseCHConnector struct {
-	baseURL      string
-	database     string
-	projectID    string
-	user         string
-	password     string
-	client       *http.Client
-	maxBodyBytes int64
-	probeOnce    sync.Once
-	probeErr     error
+	baseURL          string
+	database         string
+	projectID        string
+	user             string
+	password         string
+	client           *http.Client
+	maxBodyBytes     int64
+	probeOnce        sync.Once
+	probeErr         error
+	hasStatusMessage bool
 }
 
 // NewLangfuseCHConnector validates cfg and returns a read-only LangfuseCHConnector.
@@ -314,7 +316,7 @@ func (c *LangfuseCHConnector) TriageRemote(ctx context.Context, traceID string, 
 	return summary, nil
 }
 
-// FetchPayload lazily loads input, output, and metadata for a single observation.
+// FetchPayload lazily loads input, output, metadata, and optional status_message for a single observation.
 func (c *LangfuseCHConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error) {
 	if err := c.ensureSchema(ctx); err != nil {
 		return RawPayload{}, err
@@ -328,9 +330,13 @@ func (c *LangfuseCHConnector) FetchPayload(ctx context.Context, ref model.Payloa
 		return RawPayload{}, errors.New("langfuse-ch: span_id is required")
 	}
 
+	cols := "input, output, metadata"
+	if c.hasStatusMessage {
+		cols += ", status_message"
+	}
 	sql := fmt.Sprintf(
-		"SELECT input, output, metadata FROM %s.observations WHERE project_id = {pid:String} AND trace_id = {tid:String} AND id = {sid:String} AND is_deleted = 0 ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow",
-		c.database,
+		"SELECT %s FROM %s.observations WHERE project_id = {pid:String} AND trace_id = {tid:String} AND id = {sid:String} AND is_deleted = 0 ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow",
+		cols, c.database,
 	)
 	params := map[string]string{
 		"pid": c.projectID,
@@ -338,10 +344,10 @@ func (c *LangfuseCHConnector) FetchPayload(ctx context.Context, ref model.Payloa
 		"sid": spanID,
 	}
 
-	var row lfchPayloadRow
+	var raw json.RawMessage
 	var found bool
 	err := c.execStream(ctx, sql, params, func(dec *json.Decoder) error {
-		if err := dec.Decode(&row); err != nil {
+		if err := dec.Decode(&raw); err != nil {
 			return err
 		}
 		found = true
@@ -357,12 +363,116 @@ func (c *LangfuseCHConnector) FetchPayload(ctx context.Context, ref model.Payloa
 	if !found {
 		return RawPayload{}, fmt.Errorf("langfuse-ch: observation %q not found in trace %q", spanID, traceID)
 	}
+	var row lfchPayloadRow
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return RawPayload{}, fmt.Errorf("langfuse-ch: decode payload row: %w", err)
+	}
 	return RawPayload{
-		SpanID:   spanID,
-		Input:    lfRawToString(row.Input),
-		Output:   lfRawToString(row.Output),
-		Metadata: lfStringMap(row.Metadata),
+		SpanID:        spanID,
+		Input:         lfRawToString(row.Input),
+		Output:        lfRawToString(row.Output),
+		Metadata:      lfStringMap(row.Metadata),
+		StatusMessage: strings.TrimSpace(row.StatusMessage),
+		RawJSON:       append(json.RawMessage(nil), raw...),
 	}, nil
+}
+
+// FetchPayloads loads multiple observations in one parameterized ClickHouse query per trace_id.
+func (c *LangfuseCHConnector) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	if err := c.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	byTrace := make(map[string][]string)
+	seen := make(map[string]map[string]struct{})
+	var traceOrder []string
+	for _, ref := range refs {
+		tid := strings.TrimSpace(ref.TraceID)
+		sid := strings.TrimSpace(ref.SpanID)
+		if tid == "" || sid == "" {
+			continue
+		}
+		if _, ok := byTrace[tid]; !ok {
+			traceOrder = append(traceOrder, tid)
+			seen[tid] = make(map[string]struct{})
+		}
+		if _, dup := seen[tid][sid]; dup {
+			continue
+		}
+		seen[tid][sid] = struct{}{}
+		byTrace[tid] = append(byTrace[tid], sid)
+	}
+
+	out := make(map[string]RawPayload, len(refs))
+	cols := "id, input, output, metadata, event_ts"
+	if c.hasStatusMessage {
+		cols = "id, input, output, metadata, status_message, event_ts"
+	}
+
+	for _, tid := range traceOrder {
+		spanIDs := byTrace[tid]
+		params := map[string]string{
+			"pid": c.projectID,
+			"tid": tid,
+		}
+		placeholders := make([]string, len(spanIDs))
+		for i, sid := range spanIDs {
+			pname := "sid_" + strconv.Itoa(i)
+			params[pname] = sid
+			placeholders[i] = "{" + pname + ":String}"
+		}
+		sql := fmt.Sprintf(
+			"SELECT %s FROM %s.observations WHERE project_id = {pid:String} AND trace_id = {tid:String} AND id IN (%s) AND is_deleted = 0 ORDER BY id, event_ts DESC LIMIT 1 BY id FORMAT JSONEachRow",
+			cols, c.database, strings.Join(placeholders, ", "),
+		)
+
+		type dedupPayload struct {
+			payload    RawPayload
+			eventTS    time.Time
+			eventTSRaw string
+		}
+		best := make(map[string]dedupPayload, len(spanIDs))
+		err := c.execStream(ctx, sql, params, func(dec *json.Decoder) error {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return err
+			}
+			var row lfchPayloadRow
+			if err := json.Unmarshal(raw, &row); err != nil {
+				return err
+			}
+			if row.ID == "" {
+				return nil
+			}
+			evTS := chParseTime(row.EventTS)
+			if prev, ok := best[row.ID]; ok && !lfchNewerEvent(evTS, row.EventTS, prev.eventTS, prev.eventTSRaw) {
+				return nil
+			}
+			best[row.ID] = dedupPayload{
+				payload: RawPayload{
+					SpanID:        row.ID,
+					Input:         lfRawToString(row.Input),
+					Output:        lfRawToString(row.Output),
+					Metadata:      lfStringMap(row.Metadata),
+					StatusMessage: strings.TrimSpace(row.StatusMessage),
+					RawJSON:       append(json.RawMessage(nil), raw...),
+				},
+				eventTS:    evTS,
+				eventTSRaw: row.EventTS,
+			}
+			return nil
+		})
+		if err != nil {
+			var httpErr *lfchHTTPError
+			if errors.As(err, &httpErr) && lfchIsGrantDenied(httpErr) {
+				return out, fmt.Errorf("langfuse-ch: column-level GRANT blocks input/output access for trace %q: %w", tid, err)
+			}
+			return out, err
+		}
+		for sid, entry := range best {
+			out[sid] = entry.payload
+		}
+	}
+	return out, nil
 }
 
 func (c *LangfuseCHConnector) ensureSchema(ctx context.Context) error {
@@ -393,7 +503,9 @@ func (c *LangfuseCHConnector) ensureSchema(ctx context.Context) error {
 		}
 		if len(missing) > 0 {
 			c.probeErr = fmt.Errorf("langfuse-ch: observations schema missing required columns: %s", strings.Join(missing, ", "))
+			return
 		}
+		c.hasStatusMessage = cols["status_message"]
 	})
 	return c.probeErr
 }
@@ -541,9 +653,12 @@ type lfchTriageRow struct {
 }
 
 type lfchPayloadRow struct {
-	Input    json.RawMessage `json:"input"`
-	Output   json.RawMessage `json:"output"`
-	Metadata map[string]any  `json:"metadata"`
+	ID            string          `json:"id"`
+	Input         json.RawMessage `json:"input"`
+	Output        json.RawMessage `json:"output"`
+	Metadata      map[string]any  `json:"metadata"`
+	StatusMessage string          `json:"status_message"`
+	EventTS       string          `json:"event_ts"`
 }
 
 type lfchDedupEntry struct {

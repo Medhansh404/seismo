@@ -3,7 +3,9 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -791,6 +793,186 @@ func TestEmbeddedWebPartialBannerAndBadgeAssets(t *testing.T) {
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}
+
+type stubSliceConnector struct {
+	name     string
+	payloads map[string]ingest.RawPayload
+	errs     map[string]error
+}
+
+func (c *stubSliceConnector) Name() string { return c.name }
+
+func (c *stubSliceConnector) ListTraces(context.Context, ingest.ListOptions) ([]ingest.TraceMeta, error) {
+	return nil, nil
+}
+
+func (c *stubSliceConnector) FetchHeaders(context.Context, string) ([]model.SpanHeader, error) {
+	return nil, nil
+}
+
+func (c *stubSliceConnector) FetchPayload(_ context.Context, ref model.PayloadRef) (ingest.RawPayload, error) {
+	if err := c.errs[ref.SpanID]; err != nil {
+		return ingest.RawPayload{}, err
+	}
+	if p, ok := c.payloads[ref.SpanID]; ok {
+		return p, nil
+	}
+	return ingest.RawPayload{SpanID: ref.SpanID}, nil
+}
+
+func TestAPISlice_SingleSpanSurfacesRemoteErrorAndPreservesHeaderOnly(t *testing.T) {
+	base := time.Date(2026, 3, 12, 9, 0, 0, 0, time.UTC)
+	tr, err := profiler.NewTrace("tr-err", "remote", []model.SpanHeader{
+		{
+			SpanID:    "sp-fail",
+			TraceID:   "tr-err",
+			Name:      "remote_call",
+			Kind:      model.SpanKindLLM,
+			StartTime: base,
+			EndTime:   base.Add(time.Second),
+			Status:    model.SpanStatusOK,
+			Payload:   model.PayloadRef{Backend: "remote", TraceID: "tr-err", SpanID: "sp-fail"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTrace: %v", err)
+	}
+	conn := &stubSliceConnector{
+		name: "remote",
+		errs: map[string]error{"sp-fail": errors.New("backend timeout")},
+	}
+	tok := testToken()
+	srv := newFixtureServer(t, Config{Trace: tr, Connector: conn, TraceID: "tr-err", AuthToken: tok})
+	defer srv.payloadCache.Close()
+
+	rec := doReq(srv, http.MethodGet, "/api/slice?id=sp-fail", "", "", tok, nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("remote fetch error status = %d, want 502 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "backend timeout") {
+		t.Fatalf("expected error message in body, got %s", rec.Body.String())
+	}
+
+	// Header-only local JSONL fixture returns HTTP 200 with payload note.
+	headerLine := `{"span_id":"sp-hdr","trace_id":"tr-hdr","name":"header_only","kind":"llm","start_time":"2026-03-12T09:00:00Z","end_time":"2026-03-12T09:00:01Z","status":"ok","payload":{"loaded":false,"backend":"langfuse"}}`
+	path := filepath.Join(t.TempDir(), "header_only.jsonl")
+	if err := os.WriteFile(path, []byte(headerLine+"\n"), 0o600); err != nil {
+		t.Fatalf("write temp trace: %v", err)
+	}
+	fileSrv := newFixtureServer(t, Config{TraceFile: path, AuthToken: tok})
+	defer fileSrv.payloadCache.Close()
+
+	rec = doReq(fileSrv, http.MethodGet, "/api/slice?id=sp-hdr", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("header-only status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var sl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &sl)
+	if sl.SpanID != "sp-hdr" || !strings.Contains(sl.Note, "header-only") {
+		t.Fatalf("expected header-only note in slice, got %+v", sl)
+	}
+	if sl.Timing == nil {
+		t.Fatal("expected Timing to be populated on single-span slice")
+	}
+}
+
+func TestAPISlice_WindowRangeDescentAndRedaction(t *testing.T) {
+	fakeKey := "sk-" + strings.Repeat("z", 28)
+	fakeEmail := "bob" + "@" + "example.com"
+	base := time.Date(2026, 3, 12, 10, 0, 0, 0, time.UTC)
+
+	lines := []string{
+		`{"span_id":"s0","trace_id":"tr-win","name":"wrap_root","kind":"agent","start_time":"` + base.Format(time.RFC3339) + `","end_time":"` + base.Add(6*time.Second).Format(time.RFC3339) + `","status":"ok"}`,
+		`{"span_id":"s1","parent_span_id":"s0","trace_id":"tr-win","name":"child_llm","kind":"llm","start_time":"` + base.Add(time.Second).Format(time.RFC3339) + `","end_time":"` + base.Add(2*time.Second).Format(time.RFC3339) + `","status":"ok","input":"key=` + fakeKey + `","output":"step 1 ok"}`,
+		`{"span_id":"s2","parent_span_id":"s0","trace_id":"tr-win","name":"child_tool","kind":"tool","start_time":"` + base.Add(2*time.Second).Format(time.RFC3339) + `","end_time":"` + base.Add(3*time.Second).Format(time.RFC3339) + `","status":"ok","input":"email=` + fakeEmail + `","output":"step 2 ok"}`,
+		`{"span_id":"s3","parent_span_id":"s0","trace_id":"tr-win","name":"child_err","kind":"llm","start_time":"` + base.Add(3*time.Second).Format(time.RFC3339) + `","end_time":"` + base.Add(4*time.Second).Format(time.RFC3339) + `","status":"error","error_signature":"timeout","input":"retry","output":"failed"}`,
+		`{"span_id":"s4","parent_span_id":"s0","trace_id":"tr-win","name":"child_done","kind":"llm","start_time":"` + base.Add(4*time.Second).Format(time.RFC3339) + `","end_time":"` + base.Add(5*time.Second).Format(time.RFC3339) + `","status":"ok","input":"final","output":"complete"}`,
+	}
+	path := filepath.Join(t.TempDir(), "window_trace.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write temp trace: %v", err)
+	}
+
+	tok := testToken()
+	srv := newFixtureServer(t, Config{TraceFile: path, AuthToken: tok})
+	defer srv.payloadCache.Close()
+
+	// Negative query parameters are rejected with 400.
+	for _, q := range []string{"before=-1", "after=-1", "max_spans=-1", "max_total_bytes=-1", "depth=-1"} {
+		rec := doReq(srv, http.MethodGet, "/api/slice?id=s0&"+q, "", "", tok, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("query %s status = %d, want 400", q, rec.Code)
+		}
+	}
+
+	// Single-span wrapper descends into redacted substantive children by default.
+	rec := doReq(srv, http.MethodGet, "/api/slice?id=s0", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wrapper slice status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var wrapSl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &wrapSl)
+	if len(wrapSl.Descendants) == 0 {
+		t.Fatalf("expected descendants for empty wrapper span s0, got %+v", wrapSl)
+	}
+	if strings.Contains(rec.Body.String(), fakeKey) || strings.Contains(rec.Body.String(), fakeEmail) {
+		t.Fatalf("secret leaked in descended wrapper slice: %s", rec.Body.String())
+	}
+
+	// Explicit depth=0 disables child descent.
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=s0&depth=0", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("depth=0 status = %d", rec.Code)
+	}
+	var noDescSl ingest.PayloadSlice
+	mustDecode(t, rec.Body.Bytes(), &noDescSl)
+	if len(noDescSl.Descendants) != 0 {
+		t.Fatalf("expected no descendants with depth=0, got %d", len(noDescSl.Descendants))
+	}
+
+	// Range query with to_id returns PayloadWindow with redaction.
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=s1&to_id=s2", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("to_id window status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var rangeWin ingest.PayloadWindow
+	mustDecode(t, rec.Body.Bytes(), &rangeWin)
+	if rangeWin.AnchorSpanID != "s1" || rangeWin.ToSpanID != "s2" || len(rangeWin.Spans) != 2 {
+		t.Fatalf("unexpected range window: %+v", rangeWin)
+	}
+	if !rangeWin.Redacted || rangeWin.RedactedCount < 2 {
+		t.Fatalf("expected redaction in range window, got redacted=%v count=%d", rangeWin.Redacted, rangeWin.RedactedCount)
+	}
+	if strings.Contains(rec.Body.String(), fakeKey) || strings.Contains(rec.Body.String(), fakeEmail) {
+		t.Fatalf("secret leaked in range window: %s", rec.Body.String())
+	}
+
+	// Unknown to_id returns 404.
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=s1&to_id=missing", "", "", tok, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown to_id status = %d, want 404", rec.Code)
+	}
+
+	// Before/after/max_spans windowing sets cursors and truncates cleanly.
+	rec = doReq(srv, http.MethodGet, "/api/slice?id=s2&before=2&after=2&max_spans=3", "", "", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("before/after window status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var win ingest.PayloadWindow
+	mustDecode(t, rec.Body.Bytes(), &win)
+	if len(win.Spans) != 3 || !win.Truncated || win.NextSpanID != "s3" {
+		t.Fatalf("unexpected bounded window: len=%d truncated=%v next=%q", len(win.Spans), win.Truncated, win.NextSpanID)
+	}
+	if win.Spans[0].SpanID != "s0" {
+		t.Fatalf("expected wrapper s0 first, got %q", win.Spans[0].SpanID)
+	}
+	// Descendants of s0 must exclude s1 and s2 because they are already in the window.
+	for _, d := range win.Spans[0].Descendants {
+		if d.SpanID == "s1" || d.SpanID == "s2" {
+			t.Fatalf("window span %q duplicated in wrapper descendants", d.SpanID)
 		}
 	}
 }

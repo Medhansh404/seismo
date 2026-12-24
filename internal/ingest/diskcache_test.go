@@ -683,3 +683,62 @@ func TestDiskCache_SpanCountMismatchAndPartialRefusal(t *testing.T) {
 		t.Fatalf("partial fetch must not write cache meta file, statErr=%v", statErr)
 	}
 }
+
+type stubBatchConnector struct {
+	stubDiskCacheConnector
+	batchCalls atomic.Int32
+}
+
+func (s *stubBatchConnector) FetchPayloads(_ context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	s.batchCalls.Add(1)
+	out := make(map[string]RawPayload, len(refs))
+	for _, ref := range refs {
+		out[ref.SpanID] = RawPayload{SpanID: ref.SpanID, Input: "batched-" + ref.SpanID}
+	}
+	return out, nil
+}
+
+func TestDiskCache_FetchPayloadsForwardAndNeverPersists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	refs := []model.PayloadRef{
+		{TraceID: "tr-1", SpanID: "sp-1"},
+		{TraceID: "tr-1", SpanID: "sp-2"},
+	}
+
+	batchInner := &stubBatchConnector{stubDiskCacheConnector: stubDiskCacheConnector{name: "tempo"}}
+	ccBatch, err := NewCachedConnector(batchInner, DiskCacheConfig{Dir: dir, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewCachedConnector(batch): %v", err)
+	}
+	got, err := ccBatch.FetchPayloads(context.Background(), refs)
+	if err != nil {
+		t.Fatalf("FetchPayloads(batch): %v", err)
+	}
+	if batchInner.batchCalls.Load() != 1 || batchInner.payloadCalls.Load() != 0 {
+		t.Fatalf("expected forwarding to BatchPayloadFetcher, got batch=%d single=%d", batchInner.batchCalls.Load(), batchInner.payloadCalls.Load())
+	}
+	if got["sp-1"].Input != "batched-sp-1" || got["sp-2"].Input != "batched-sp-2" {
+		t.Fatalf("unexpected batched result: %+v", got)
+	}
+
+	singleInner := &stubDiskCacheConnector{name: "langfuse"}
+	ccSingle, err := NewCachedConnector(singleInner, DiskCacheConfig{Dir: dir, TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewCachedConnector(single): %v", err)
+	}
+	gotSingle, err := ccSingle.FetchPayloads(context.Background(), refs)
+	if err != nil {
+		t.Fatalf("FetchPayloads(single): %v", err)
+	}
+	if singleInner.payloadCalls.Load() != 2 || gotSingle["sp-1"].Input != "raw-in" {
+		t.Fatalf("expected fallback loop over FetchPayload, got calls=%d res=%+v", singleInner.payloadCalls.Load(), gotSingle)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("FetchPayloads must never persist payloads to disk, found %d files", len(entries))
+	}
+}

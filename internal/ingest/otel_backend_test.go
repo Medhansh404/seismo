@@ -354,3 +354,99 @@ func TestNormalizeOTelAttributesAcrossAgentFrameworks(t *testing.T) {
 		})
 	}
 }
+
+func TestTempoAndClickHouseFetchPayloadsBatch(t *testing.T) {
+	t.Parallel()
+
+	var tempoHits int
+	tempoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tempoHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"batches": [{
+				"scopeSpans": [{
+					"spans": [
+						{
+							"traceId": "t-1",
+							"spanId": "s-1",
+							"name": "llm",
+							"status": {"code": "STATUS_CODE_ERROR", "message": "quota exceeded"},
+							"attributes": [
+								{"key": "gen_ai.prompt", "value": {"stringValue": "p1"}},
+								{"key": "gen_ai.completion", "value": {"stringValue": "o1"}}
+							]
+						},
+						{
+							"traceId": "t-1",
+							"spanId": "s-2",
+							"name": "tool",
+							"status": {"code": "STATUS_CODE_OK"},
+							"attributes": [
+								{"key": "input.value", "value": {"stringValue": "p2"}},
+								{"key": "output.value", "value": {"stringValue": "o2"}}
+							]
+						}
+					]
+				}]
+			}]
+		}`))
+	}))
+	defer tempoSrv.Close()
+
+	tc, err := NewTempoConnector(TempoConfig{BaseURL: tempoSrv.URL, HTTPClient: tempoSrv.Client()})
+	if err != nil {
+		t.Fatalf("NewTempoConnector: %v", err)
+	}
+	tGot, err := tc.FetchPayloads(context.Background(), []model.PayloadRef{
+		{TraceID: "t-1", SpanID: "s-1"},
+		{TraceID: "t-1", SpanID: "s-2"},
+	})
+	if err != nil {
+		t.Fatalf("Tempo FetchPayloads: %v", err)
+	}
+	if tempoHits != 1 {
+		t.Fatalf("expected 1 tempo fetch for trace, got %d", tempoHits)
+	}
+	if tGot["s-1"].StatusMessage != "quota exceeded" || tGot["s-2"].Input != "p2" {
+		t.Fatalf("unexpected tempo batch payloads: %+v", tGot)
+	}
+
+	var chHits int
+	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chHits++
+		sqlBytes, _ := io.ReadAll(r.Body)
+		sql := string(sqlBytes)
+		if !strings.Contains(sql, "SpanId IN ('s-1','s-2')") || !strings.Contains(sql, "StatusMessage") || !strings.Contains(sql, "exception.stacktrace") {
+			t.Errorf("unexpected CH batch SQL: %s", sql)
+		}
+		_, _ = w.Write([]byte(strings.Join([]string{
+			`{"SpanId":"s-1","StatusMessage":"boom","PayloadAttributes":{"tool.input":"ti1","exception.message":"bad"}}`,
+			`{"SpanId":"s-2","StatusMessage":"","PayloadAttributes":{"gen_ai.prompt":"cp2","tool.output":"to2"}}`,
+		}, "\n") + "\n"))
+	}))
+	defer chSrv.Close()
+
+	cc, err := NewClickHouseConnector(ClickHouseConfig{BaseURL: chSrv.URL, HTTPClient: chSrv.Client()})
+	if err != nil {
+		t.Fatalf("NewClickHouseConnector: %v", err)
+	}
+	if _, err := cc.FetchPayloads(context.Background(), []model.PayloadRef{{TraceID: "t-1", SpanID: "s1'; DROP TABLE x"}}); err == nil {
+		t.Fatal("expected SQL injection span_id to be rejected")
+	}
+	cGot, err := cc.FetchPayloads(context.Background(), []model.PayloadRef{
+		{TraceID: "t-1", SpanID: "s-1"},
+		{TraceID: "t-1", SpanID: "s-2"},
+	})
+	if err != nil {
+		t.Fatalf("ClickHouse FetchPayloads: %v", err)
+	}
+	if chHits != 1 {
+		t.Fatalf("expected 1 clickhouse query per trace, got %d", chHits)
+	}
+	if cGot["s-1"].StatusMessage != "boom" || cGot["s-1"].Input != "ti1" || cGot["s-1"].Metadata["exception.message"] != "bad" {
+		t.Fatalf("unexpected CH s-1 payload: %+v", cGot["s-1"])
+	}
+	if cGot["s-2"].Input != "cp2" || cGot["s-2"].Output != "to2" {
+		t.Fatalf("unexpected CH s-2 payload: %+v", cGot["s-2"])
+	}
+}

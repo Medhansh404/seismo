@@ -13,6 +13,9 @@ const CARDS_KEY = 'seismo.pinnedCards';
 const FLAME_DEFAULT_MAX_NODES = 4000;
 const FLOW_DEFAULT_LIMIT = 300;
 const GRAPH_EDGES_ROW_CAP = 100;
+const CLIENT_DIAG_MAX = 30;
+const GITHUB_REPO_URL = 'https://github.com/Medhansh404/seismo';
+const GITHUB_ISSUE_MAX_URL = 6000;
 
 const SQL_PRESETS = [
   {
@@ -128,7 +131,19 @@ const state = {
   remoteTracesFilter: '',
   loadAbortCtrl: null,
   loadPollTimer: null,
+  clientDiagnostics: [],
+  clientDiagSeq: 0,
+  diagBundleClientSeq: 0,
+  hasSessionDiagEvent: false,
+  diagPostingCount: 0,
+  feedbackTab: 'report',
+  diagBundle: null,
+  diagLoading: false,
+  analyticsResp: null,
+  analyticsLoading: false,
 };
+
+const clientEventSeq = new WeakMap();
 
 const dom = {};
 
@@ -245,17 +260,180 @@ function showBanner(message, variant = 'success') {
     : variant === 'warning'
       ? 'warning'
       : 'success';
-  dom.statusBanner.textContent = message;
   dom.statusBanner.classList.remove('hidden', 'error', 'success', 'warning');
   dom.statusBanner.classList.add(kind);
-  if (state.bannerTimer) clearTimeout(state.bannerTimer);
-  state.bannerTimer = setTimeout(() => {
-    dom.statusBanner.classList.add('hidden');
-  }, kind === 'success' ? 3000 : 6000);
+  if (state.bannerTimer) {
+    clearTimeout(state.bannerTimer);
+    state.bannerTimer = null;
+  }
+  if (kind === 'error' || kind === 'warning') {
+    const reportBtn = el('button', 'btn btn-subtle btn-xs', 'Report issue');
+    reportBtn.type = 'button';
+    reportBtn.addEventListener('click', () => {
+      if (state.bannerTimer) {
+        clearTimeout(state.bannerTimer);
+        state.bannerTimer = null;
+      }
+      dom.statusBanner.classList.add('hidden');
+      openFeedbackModal('report');
+    });
+    dom.statusBanner.replaceChildren(el('span', 'banner-text', message), reportBtn);
+    state.bannerTimer = setTimeout(() => {
+      dom.statusBanner.classList.add('hidden');
+    }, 10000);
+  } else {
+    dom.statusBanner.textContent = message;
+    state.bannerTimer = setTimeout(() => {
+      dom.statusBanner.classList.add('hidden');
+    }, 3000);
+  }
+}
+
+function stripTrailingHighSurrogate(text) {
+  return text.replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function sanitizeRoute(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/#.*$/, '').replace(/\?.*$/, '');
+  s = s.replace(/(:\/\/)[^/?#\s"'<>)\]]+@/g, '$1[redacted]@');
+  s = s.replace(/\/Users\/[^/\s]+/g, '/Users/[user]');
+  s = s.replace(/\/home\/[^/\s]+/g, '/home/[user]');
+  s = s.replace(/[A-Za-z]:\\Users\\[^\\\s]+/g, 'C:\\Users\\[user]');
+  s = s.replace(/[A-Za-z]:\/Users\/[^/\s]+/g, 'C:/Users/[user]');
+  s = s.replace(/\b[0-9a-fA-F]{24,}\b/g, '[id]');
+  return stripTrailingHighSurrogate(s.slice(0, 160));
+}
+
+function sanitizeDiagMessage(raw, maxLen = 400) {
+  let s = String(raw || '');
+  s = s.replace(/(:\/\/)[^/?#\s"'<>)\]]+@/g, '$1[redacted]@');
+  s = s.replace(/\?[^\s"'<>)]+/g, '?[redacted]');
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED_TOKEN]');
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
+  s = s.replace(/\b(?:sk-lf|pk-lf|sk|lsv2|ghp|gho|glpat)[-_][A-Za-z0-9_-]{8,}/g, '[REDACTED_API_KEY]');
+  s = s.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED_GOOGLE_KEY]');
+  s = s.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]');
+  s = s.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]');
+  s = s.replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_SSN]');
+  s = s.replace(/\b(?:\d[ -]?){12,18}\d\b/g, '[REDACTED_CARD]');
+  s = s.replace(/\/Users\/[^/\s]+/g, '/Users/[user]');
+  s = s.replace(/\/home\/[^/\s]+/g, '/home/[user]');
+  s = s.replace(/[A-Za-z]:\\Users\\[^\\\s]+/g, 'C:\\Users\\[user]');
+  s = s.replace(/[A-Za-z]:\/Users\/[^/\s]+/g, 'C:/Users/[user]');
+  s = s.replace(/\b[0-9a-fA-F]{32,}\b/g, '[id]');
+  s = s.trim();
+  return s.length > maxLen ? `${stripTrailingHighSurrogate(s.slice(0, maxLen))}…` : s;
+}
+
+function sanitizeDiagStack(raw, maxLen = 2000) {
+  if (!raw) return '';
+  const lines = String(raw).split('\n').slice(0, 15).map((line) => sanitizeDiagMessage(line, 240));
+  const joined = lines.join('\n');
+  return joined.length > maxLen ? `${joined.slice(0, maxLen)}…` : joined;
+}
+
+function spanCountBucket(n) {
+  const count = Number(n || 0);
+  if (count <= 0) return '0';
+  if (count <= 100) return '1-100';
+  if (count <= 1000) return '101-1k';
+  if (count <= 10000) return '1k-10k';
+  if (count <= 50000) return '10k-50k';
+  return '50k+';
+}
+
+function currentDiagContext(httpStatus = 0) {
+  const s = state.profile?.summary;
+  const ctx = {
+    backend_kind: state.connection?.backend || '',
+    span_count_bucket: spanCountBucket(s?.span_count || 0),
+    partial: Boolean(s?.partial),
+    active_tab: state.activeTab || 'overview',
+  };
+  if (httpStatus > 0) ctx.http_status = httpStatus;
+  return ctx;
+}
+
+function updateFeedbackDot() {
+  if (!dom.feedbackDot) return;
+  dom.feedbackDot.classList.toggle('hidden', !state.hasSessionDiagEvent);
+}
+
+// Guard against recursive event reporting when /api/diagnostics/event fails.
+function recordClientDiagnostic({ kind, routeOrCmd, message, stack, httpStatus = 0 }) {
+  const event = {
+    id: `local-${Date.now()}-${state.clientDiagnostics.length + 1}`,
+    timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    surface: 'ui-client',
+    kind: String(kind || 'js_error'),
+    route_or_cmd: sanitizeRoute(routeOrCmd),
+    message: sanitizeDiagMessage(message, 400),
+    stack: sanitizeDiagStack(stack, 2000),
+    context: currentDiagContext(httpStatus),
+  };
+  state.clientDiagSeq += 1;
+  clientEventSeq.set(event, state.clientDiagSeq);
+  state.clientDiagnostics.push(event);
+  if (state.clientDiagnostics.length > CLIENT_DIAG_MAX) {
+    state.clientDiagnostics.splice(0, state.clientDiagnostics.length - CLIENT_DIAG_MAX);
+  }
+  state.hasSessionDiagEvent = true;
+  updateFeedbackDot();
+
+  if (dom.feedbackModal && !dom.feedbackModal.classList.contains('hidden') && state.feedbackTab === 'report' && !state.diagLoading) {
+    renderReportTab();
+  }
+
+  if (state.diagPostingCount >= 3 || typeof fetch !== 'function') return;
+  state.diagPostingCount += 1;
+  fetch('/api/diagnostics/event', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      kind: event.kind,
+      route_or_cmd: event.route_or_cmd,
+      message: event.message,
+      stack: event.stack,
+      context: event.context,
+    }),
+  }).catch(() => {}).finally(() => {
+    state.diagPostingCount = Math.max(0, state.diagPostingCount - 1);
+  });
+}
+
+function captureCanvasError(name, err) {
+  recordClientDiagnostic({
+    kind: 'canvas_error',
+    routeOrCmd: name,
+    message: err?.message || String(err || 'Canvas render failed'),
+    stack: err?.stack || '',
+  });
+}
+
+function isDiagnosticsEndpoint(url) {
+  return typeof url === 'string' && url.includes('/api/diagnostics/');
 }
 
 async function apiFetchWithMeta(url, options = {}) {
-  const res = await fetch(url, { credentials: 'same-origin', ...options });
+  const isDiag = isDiagnosticsEndpoint(url);
+  let res;
+  try {
+    res = await fetch(url, { credentials: 'same-origin', ...options });
+  } catch (err) {
+    if (!isDiag && (!err || err.name !== 'AbortError')) {
+      recordClientDiagnostic({
+        kind: 'api_error',
+        routeOrCmd: url,
+        message: err?.message || 'Network request failed',
+        stack: err?.stack || '',
+        httpStatus: 0,
+      });
+    }
+    throw err;
+  }
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -271,6 +449,14 @@ async function apiFetchWithMeta(url, options = {}) {
     } catch (_) {}
     if (res.status === 401) {
       detail = 'Unauthorized session — open the launch URL with ?token=...';
+    }
+    if (!isDiag && res.status >= 500) {
+      recordClientDiagnostic({
+        kind: 'http_5xx',
+        routeOrCmd: url,
+        message: detail,
+        httpStatus: res.status,
+      });
     }
     throw new Error(detail);
   }
@@ -405,11 +591,15 @@ function renderMRISection() {
   if (!s) return;
 
   if (dom.mriCanvas) {
-    renderMRIStrip(dom.mriCanvas, state.profile, {
-      activeEpisodeId: state.activeEpisodeId,
-      onSelectBucket: handleMRIBucketSelect,
-      tooltipEl: dom.canvasTooltip,
-    });
+    try {
+      renderMRIStrip(dom.mriCanvas, state.profile, {
+        activeEpisodeId: state.activeEpisodeId,
+        onSelectBucket: handleMRIBucketSelect,
+        tooltipEl: dom.canvasTooltip,
+      });
+    } catch (err) {
+      captureCanvasError('renderMRIStrip', err);
+    }
   }
 
   if (dom.mriGaps) {
@@ -539,11 +729,15 @@ async function selectEpisode(episodeId, { userCleared = false } = {}) {
   updateEpisodeFilterPill();
   renderOverview();
   if (dom.mriCanvas && state.profile) {
-    renderMRIStrip(dom.mriCanvas, state.profile, {
-      activeEpisodeId: state.activeEpisodeId,
-      onSelectBucket: handleMRIBucketSelect,
-      tooltipEl: dom.canvasTooltip,
-    });
+    try {
+      renderMRIStrip(dom.mriCanvas, state.profile, {
+        activeEpisodeId: state.activeEpisodeId,
+        onSelectBucket: handleMRIBucketSelect,
+        tooltipEl: dom.canvasTooltip,
+      });
+    } catch (err) {
+      captureCanvasError('renderMRIStrip', err);
+    }
   }
   if (state.activeTab === 'flamegraph') {
     await loadFlamegraph({ force: true });
@@ -583,31 +777,47 @@ function setActiveTab(tab) {
 
 function renderActiveCanvases() {
   if (dom.mriCanvas && state.profile) {
-    renderMRIStrip(dom.mriCanvas, state.profile, {
-      activeEpisodeId: state.activeEpisodeId,
-      onSelectBucket: handleMRIBucketSelect,
-      tooltipEl: dom.canvasTooltip,
-    });
+    try {
+      renderMRIStrip(dom.mriCanvas, state.profile, {
+        activeEpisodeId: state.activeEpisodeId,
+        onSelectBucket: handleMRIBucketSelect,
+        tooltipEl: dom.canvasTooltip,
+      });
+    } catch (err) {
+      captureCanvasError('renderMRIStrip', err);
+    }
   }
   if (state.activeTab === 'graph') {
     if (state.graphMode === 'state' && dom.graphCanvas && state.profile) {
-      renderStateGraph(dom.graphCanvas, state.profile.state_graph || [], {
-        onSelectEdge: handleSelectEdge,
-        tooltipEl: dom.canvasTooltip,
-      });
+      try {
+        renderStateGraph(dom.graphCanvas, state.profile.state_graph || [], {
+          onSelectEdge: handleSelectEdge,
+          tooltipEl: dom.canvasTooltip,
+        });
+      } catch (err) {
+        captureCanvasError('renderStateGraph', err);
+      }
     } else if (state.graphMode === 'flow' && dom.flowCanvas && state.flowData) {
-      if (state.flowCtrl && typeof state.flowCtrl.redraw === 'function') {
-        state.flowCtrl.redraw();
-      } else {
-        mountContextFlow();
+      try {
+        if (state.flowCtrl && typeof state.flowCtrl.redraw === 'function') {
+          state.flowCtrl.redraw();
+        } else {
+          mountContextFlow();
+        }
+      } catch (err) {
+        captureCanvasError('renderContextFlow', err);
       }
     }
   }
   if (state.activeTab === 'flamegraph' && dom.flameCanvas && state.flameLoaded) {
-    if (state.flameCtrl && typeof state.flameCtrl.redraw === 'function') {
-      state.flameCtrl.redraw();
-    } else {
-      mountFlamegraph();
+    try {
+      if (state.flameCtrl && typeof state.flameCtrl.redraw === 'function') {
+        state.flameCtrl.redraw();
+      } else {
+        mountFlamegraph();
+      }
+    } catch (err) {
+      captureCanvasError('renderFlamegraph', err);
     }
   }
   if (state.activeTab === 'cards' && state.profile) {
@@ -853,10 +1063,14 @@ function renderGraphView() {
   }
 
   if (state.activeTab === 'graph' && state.graphMode === 'state' && dom.graphCanvas) {
-    renderStateGraph(dom.graphCanvas, edges, {
-      onSelectEdge: handleSelectEdge,
-      tooltipEl: dom.canvasTooltip,
-    });
+    try {
+      renderStateGraph(dom.graphCanvas, edges, {
+        onSelectEdge: handleSelectEdge,
+        tooltipEl: dom.canvasTooltip,
+      });
+    } catch (err) {
+      captureCanvasError('renderStateGraph', err);
+    }
   }
 
   if (dom.graphEdgesTable) {
@@ -1008,11 +1222,15 @@ function mountContextFlow() {
     state.flowCtrl.destroy();
     state.flowCtrl = null;
   }
-  state.flowCtrl = renderContextFlow(dom.flowCanvas, state.flowData, {
-    selectedSpanId: state.selectedSpanId,
-    onSelectSpan: (spanId) => openInspector(spanId),
-    tooltipEl: dom.canvasTooltip,
-  });
+  try {
+    state.flowCtrl = renderContextFlow(dom.flowCanvas, state.flowData, {
+      selectedSpanId: state.selectedSpanId,
+      onSelectSpan: (spanId) => openInspector(spanId),
+      tooltipEl: dom.canvasTooltip,
+    });
+  } catch (err) {
+    captureCanvasError('renderContextFlow', err);
+  }
 }
 
 function handleSelectEdge(edge) {
@@ -1077,11 +1295,15 @@ async function loadFlamegraph({ maxNodes = state.flameMaxNodes, force = false, a
         updateEpisodeFilterPill();
         renderOverview();
         if (dom.mriCanvas && state.profile) {
-          renderMRIStrip(dom.mriCanvas, state.profile, {
-            activeEpisodeId: state.activeEpisodeId,
-            onSelectBucket: handleMRIBucketSelect,
-            tooltipEl: dom.canvasTooltip,
-          });
+          try {
+            renderMRIStrip(dom.mriCanvas, state.profile, {
+              activeEpisodeId: state.activeEpisodeId,
+              onSelectBucket: handleMRIBucketSelect,
+              tooltipEl: dom.canvasTooltip,
+            });
+          } catch (err) {
+            captureCanvasError('renderMRIStrip', err);
+          }
         }
         const scopedParams = new URLSearchParams();
         scopedParams.set('episode_id', hottest.id);
@@ -1148,11 +1370,15 @@ function renderFlameLodBanner() {
       updateEpisodeFilterPill();
       renderOverview();
       if (dom.mriCanvas && state.profile) {
-        renderMRIStrip(dom.mriCanvas, state.profile, {
-          activeEpisodeId: state.activeEpisodeId,
-          onSelectBucket: handleMRIBucketSelect,
-          tooltipEl: dom.canvasTooltip,
-        });
+        try {
+          renderMRIStrip(dom.mriCanvas, state.profile, {
+            activeEpisodeId: state.activeEpisodeId,
+            onSelectBucket: handleMRIBucketSelect,
+            tooltipEl: dom.canvasTooltip,
+          });
+        } catch (err) {
+          captureCanvasError('renderMRIStrip', err);
+        }
       }
       loadFlamegraph({ maxNodes: 0, force: true, allowAutoScope: false });
     });
@@ -1224,12 +1450,16 @@ function mountFlamegraph() {
     state.flameCtrl.destroy();
     state.flameCtrl = null;
   }
-  state.flameCtrl = renderFlamegraph(dom.flameCanvas, state.flameNodes, {
-    mode: state.flameMode,
-    selectedSpanId: state.selectedSpanId,
-    onSelectSpan: (spanId) => openInspector(spanId),
-    tooltipEl: dom.canvasTooltip,
-  });
+  try {
+    state.flameCtrl = renderFlamegraph(dom.flameCanvas, state.flameNodes, {
+      mode: state.flameMode,
+      selectedSpanId: state.selectedSpanId,
+      onSelectSpan: (spanId) => openInspector(spanId),
+      tooltipEl: dom.canvasTooltip,
+    });
+  } catch (err) {
+    captureCanvasError('renderFlamegraph', err);
+  }
 }
 
 function setFlameMode(mode, userInitiated = true) {
@@ -1491,10 +1721,14 @@ function renderCardCharts() {
   dom.cardsGrid.querySelectorAll('canvas[data-card-id]').forEach((canvas) => {
     const def = CARD_DEFS.find((d) => d.id === canvas.dataset.cardId);
     if (!def) return;
-    renderMiniChart(canvas, def.items(state), {
-      color: def.color,
-      formatValue: def.formatValue,
-    });
+    try {
+      renderMiniChart(canvas, def.items(state), {
+        color: def.color,
+        formatValue: def.formatValue,
+      });
+    } catch (err) {
+      captureCanvasError(`renderMiniChart:${def.id}`, err);
+    }
   });
 }
 
@@ -2003,6 +2237,11 @@ function stopLoadProgressPolling() {
 }
 
 function showPartialTraceBanner(traceId, spanCount, expectedSpans = 0) {
+  recordClientDiagnostic({
+    kind: 'partial_load',
+    routeOrCmd: '/api/profile',
+    message: `Partial trace loaded (${spanCountBucket(spanCount)} spans${expectedSpans > 0 ? `, expected ${spanCountBucket(expectedSpans)}` : ''})`,
+  });
   if (!dom.statusBanner) return;
   if (state.bannerTimer) {
     clearTimeout(state.bannerTimer);
@@ -2017,14 +2256,20 @@ function showPartialTraceBanner(traceId, spanCount, expectedSpans = 0) {
   } else {
     detail = `${spanCount.toLocaleString()} spans loaded & checkpointed`;
   }
-  const msg = el('span', '', `Partial trace ${traceId} (${detail}). `);
+  const msg = el('span', 'banner-text', `Partial trace ${traceId} (${detail}).`);
   const btn = el('button', 'btn btn-subtle btn-xs', 'Continue Loading');
   btn.type = 'button';
   btn.addEventListener('click', () => {
     openConnectModal();
     loadRemoteTrace(traceId);
   });
-  dom.statusBanner.replaceChildren(msg, btn);
+  const reportBtn = el('button', 'btn btn-subtle btn-xs', 'Report issue');
+  reportBtn.type = 'button';
+  reportBtn.addEventListener('click', () => {
+    dom.statusBanner.classList.add('hidden');
+    openFeedbackModal('report');
+  });
+  dom.statusBanner.replaceChildren(msg, btn, reportBtn);
 }
 
 async function loadRemoteTrace(traceId, opts = {}) {
@@ -2148,6 +2393,493 @@ async function disconnectBackend(forget, backend) {
   }
 }
 
+function safeOpenGitHub(url) {
+  const target = String(url || '').trim();
+  if (!target.startsWith(`${GITHUB_REPO_URL}/`)) {
+    showBanner('Refused to open non-repository URL.', true);
+    return;
+  }
+  window.open(target, '_blank', 'noopener,noreferrer');
+}
+
+async function copyTextToClipboard(text, successMsg) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = el('textarea', 'hidden');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    showBanner(successMsg || 'Copied to clipboard.');
+  } catch (err) {
+    showBanner(`Copy failed: ${err.message}`, true);
+  }
+}
+
+function downloadJSONFile(filename, data) {
+  try {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    showBanner(`Download failed: ${err.message}`, true);
+  }
+}
+
+function formatByteSize(text) {
+  const bytes = new Blob([text]).size;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function buildEffectiveDiagBundle() {
+  const note = sanitizeDiagMessage(dom.reportNote?.value || '', 1000);
+  if (state.diagBundle) {
+    const serverEvents = Array.isArray(state.diagBundle.events) ? state.diagBundle.events : [];
+    const newerClient = state.clientDiagnostics.filter((ev) => (clientEventSeq.get(ev) || 0) > state.diagBundleClientSeq);
+    const events = serverEvents.length > 0 ? serverEvents.concat(newerClient) : state.clientDiagnostics.slice();
+    return {
+      ...state.diagBundle,
+      user_note: note,
+      events,
+    };
+  }
+  return {
+    schema: 'seismo.diagnostics/v1',
+    generated_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    env: {},
+    user_note: note,
+    events: state.clientDiagnostics.slice(),
+    latest_crash: null,
+    crash_count: 0,
+    github_issue_url: `${GITHUB_REPO_URL}/issues/new?template=bug_report.md&labels=bug`,
+  };
+}
+
+function buildClientGitHubIssueURL(bundle) {
+  const note = String(bundle?.user_note || '').trim();
+  const serverURL = String(bundle?.github_issue_url || '');
+  if (!note && serverURL.startsWith(`${GITHUB_REPO_URL}/`) && serverURL.length <= GITHUB_ISSUE_MAX_URL) {
+    return serverURL;
+  }
+  const events = Array.isArray(bundle?.events) ? bundle.events : [];
+  const latest = events[events.length - 1] || null;
+  const titleBase = stripTrailingHighSurrogate(
+    (latest ? `[Bug] ${latest.kind}: ${latest.message}` : '[Bug] Issue report').slice(0, 90)
+  );
+  const env = bundle?.env || {};
+  const lines = [
+    '### Summary',
+    note || '(No additional notes provided.)',
+    '',
+    '### Environment',
+    `- Version: ${env.version || 'unknown'} (${env.commit || 'dev'})`,
+    `- Platform: ${env.os || 'unknown'}/${env.arch || 'unknown'} · Go ${env.go_version || 'unknown'}`,
+    `- Schema: ${bundle?.schema || 'seismo.diagnostics/v1'}`,
+  ];
+  if (bundle?.crash_count > 0 && bundle?.latest_crash) {
+    lines.push(
+      '',
+      '### Latest Crash',
+      `- Surface: ${bundle.latest_crash.surface || 'unknown'} (${bundle.latest_crash.command || ''})`,
+      `- Message: ${bundle.latest_crash.message || ''}`
+    );
+  }
+  if (events.length > 0) {
+    lines.push('', `### Recent Events (${events.length})`);
+    events.slice(-8).forEach((ev) => {
+      lines.push(`- \`${ev.timestamp || ''}\` [${ev.surface || ''}/${ev.kind || ''}] ${ev.route_or_cmd || ''}: ${ev.message || ''}`);
+    });
+  }
+  const basePrefix = `${GITHUB_REPO_URL}/issues/new?template=bug_report.md&labels=bug&title=${encodeURIComponent(titleBase)}&body=`;
+  const remaining = Math.max(0, GITHUB_ISSUE_MAX_URL - basePrefix.length);
+  const suffix = '\n\n_(truncated — attach downloaded JSON for full details)_';
+  let content = lines.join('\n');
+  let body = content;
+  while (encodeURIComponent(body).length > remaining && content.length > 40) {
+    content = stripTrailingHighSurrogate(content.slice(0, Math.floor(content.length * 0.85)));
+    body = `${content}${suffix}`;
+  }
+  return `${basePrefix}${encodeURIComponent(body)}`;
+}
+
+function openFeedbackModal(tab = 'report') {
+  if (!dom.feedbackModal) return;
+  dom.feedbackModal.classList.remove('hidden');
+  setFeedbackTab(tab === 'analytics' ? 'analytics' : 'report');
+}
+
+function closeFeedbackModal() {
+  if (!dom.feedbackModal) return;
+  dom.feedbackModal.classList.add('hidden');
+}
+
+function setFeedbackTab(tab) {
+  state.feedbackTab = tab === 'analytics' ? 'analytics' : 'report';
+  const isReport = state.feedbackTab === 'report';
+  if (dom.feedbackTabReport) {
+    dom.feedbackTabReport.classList.toggle('active', isReport);
+    dom.feedbackTabReport.setAttribute('aria-selected', isReport ? 'true' : 'false');
+  }
+  if (dom.feedbackTabAnalytics) {
+    dom.feedbackTabAnalytics.classList.toggle('active', !isReport);
+    dom.feedbackTabAnalytics.setAttribute('aria-selected', !isReport ? 'true' : 'false');
+  }
+  if (dom.feedbackPanelReport) dom.feedbackPanelReport.classList.toggle('hidden', !isReport);
+  if (dom.feedbackPanelAnalytics) dom.feedbackPanelAnalytics.classList.toggle('hidden', isReport);
+
+  if (isReport) {
+    renderReportTab();
+    loadDiagnosticsBundle();
+  } else {
+    renderAnalyticsTab();
+    loadAnalyticsSummary();
+  }
+}
+
+async function loadDiagnosticsBundle() {
+  if (state.diagLoading) return;
+  state.diagLoading = true;
+  const fetchStartSeq = state.clientDiagSeq;
+  try {
+    const bundle = await apiFetch('/api/diagnostics/bundle');
+    state.diagBundle = bundle;
+    state.diagBundleClientSeq = fetchStartSeq;
+    if ((bundle?.events?.length || 0) > 0 || (bundle?.crash_count || 0) > 0) {
+      state.hasSessionDiagEvent = true;
+      updateFeedbackDot();
+    }
+  } catch (_) {
+    // Keep local clientDiagnostics fallback when server bundle is unreachable.
+  } finally {
+    state.diagLoading = false;
+    if (dom.feedbackModal && !dom.feedbackModal.classList.contains('hidden') && state.feedbackTab === 'report') {
+      renderReportTab();
+    }
+  }
+}
+
+function renderReportTab() {
+  const bundle = buildEffectiveDiagBundle();
+  const events = Array.isArray(bundle.events) ? bundle.events : [];
+
+  if (dom.reportCrashBanner) {
+    if (bundle.crash_count > 0 && bundle.latest_crash) {
+      dom.reportCrashBanner.textContent = `${bundle.crash_count} saved crash report(s) found — latest: ${bundle.latest_crash.command || bundle.latest_crash.surface || 'unknown'}: ${bundle.latest_crash.message || ''}`;
+      dom.reportCrashBanner.classList.remove('hidden');
+    } else {
+      dom.reportCrashBanner.classList.add('hidden');
+      dom.reportCrashBanner.textContent = '';
+    }
+  }
+
+  if (dom.reportEventsCount) {
+    dom.reportEventsCount.textContent = `${events.length} event${events.length === 1 ? '' : 's'}`;
+  }
+
+  if (dom.reportEventsList) {
+    if (events.length === 0) {
+      dom.reportEventsList.replaceChildren(
+        el('div', 'empty-state', 'No errors recorded in this session — you can still share feedback.')
+      );
+    } else {
+      dom.reportEventsList.replaceChildren(
+        ...events.slice().reverse().map((ev) => {
+          const row = el('div', `diag-event-row kind-${ev.kind || 'js_error'}`);
+          const top = el('div', 'diag-event-top');
+          const badges = el('div', 'diag-event-badges');
+          badges.append(
+            el('span', ev.kind === 'partial_load' ? 'badge badge-warn' : 'badge badge-error', ev.kind || 'error'),
+            el('span', 'mono-pill', ev.surface || 'ui-client')
+          );
+          if (ev.route_or_cmd) badges.append(el('span', 'mono-pill', ev.route_or_cmd));
+          top.append(badges, el('span', 'muted-hint mono', ev.timestamp || ''));
+          row.append(top, el('div', 'diag-event-msg', ev.message || '(no message)'));
+          return row;
+        })
+      );
+    }
+  }
+
+  const jsonText = JSON.stringify(bundle, null, 2);
+  if (dom.reportPreview) dom.reportPreview.textContent = jsonText;
+  if (dom.reportPreviewMeta) dom.reportPreviewMeta.textContent = formatByteSize(jsonText);
+}
+
+async function clearDiagnosticsEvents() {
+  state.clientDiagnostics = [];
+  state.diagBundleClientSeq = state.clientDiagSeq;
+  state.hasSessionDiagEvent = false;
+  updateFeedbackDot();
+  try {
+    await apiFetch('/api/diagnostics/clear', { method: 'POST' });
+    state.diagBundle = null;
+    await loadDiagnosticsBundle();
+    showBanner('Cleared diagnostic events.');
+  } catch (err) {
+    state.diagBundle = null;
+    renderReportTab();
+    showBanner(`Cleared local events (server clear failed: ${err.message})`, 'warning');
+  }
+}
+
+async function loadAnalyticsSummary() {
+  if (state.analyticsLoading) return;
+  state.analyticsLoading = true;
+  try {
+    state.analyticsResp = await apiFetch('/api/analytics/summary');
+  } catch (err) {
+    showBanner(`Failed to load tool analytics: ${err.message}`, true);
+  } finally {
+    state.analyticsLoading = false;
+    if (dom.feedbackModal && !dom.feedbackModal.classList.contains('hidden') && state.feedbackTab === 'analytics') {
+      renderAnalyticsTab();
+    }
+  }
+}
+
+async function toggleAnalyticsEnabled(enabled) {
+  const prev = Boolean(state.analyticsResp?.status?.enabled);
+  try {
+    const res = await apiFetch('/api/analytics/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: Boolean(enabled) }),
+    });
+    if (state.analyticsResp) {
+      state.analyticsResp.status = res.status;
+    } else {
+      state.analyticsResp = { shared_mode: Boolean(res.shared_mode), status: res.status, summary: null };
+    }
+    showBanner(enabled ? 'Local tool analytics recording enabled.' : 'Local tool analytics recording paused.');
+    await loadAnalyticsSummary();
+  } catch (err) {
+    if (dom.analyticsEnabledChk) dom.analyticsEnabledChk.checked = prev;
+    showBanner(`Failed to update analytics setting: ${err.message}`, true);
+  }
+}
+
+async function clearAnalyticsHistory() {
+  try {
+    const res = await apiFetch('/api/analytics/clear', { method: 'POST' });
+    showBanner(`Cleared tool analytics history (${res.removed || 0} file(s) removed).`);
+    await loadAnalyticsSummary();
+  } catch (err) {
+    showBanner(`Failed to clear analytics history: ${err.message}`, true);
+  }
+}
+
+function renderAnalyticsTab() {
+  const resp = state.analyticsResp;
+  const status = resp?.status || {};
+  const shared = Boolean(resp?.shared_mode);
+  const summary = resp?.summary || null;
+
+  if (dom.analyticsEnabledChk) {
+    dom.analyticsEnabledChk.checked = Boolean(status.enabled);
+    dom.analyticsEnabledChk.disabled = shared || Boolean(status.env_disabled);
+  }
+  if (dom.analyticsEnvBadge) {
+    if (shared) {
+      dom.analyticsEnvBadge.textContent = 'Shared mode (disabled)';
+      dom.analyticsEnvBadge.classList.remove('hidden');
+    } else if (status.env_disabled) {
+      dom.analyticsEnvBadge.textContent = `Disabled by ${status.env_reason || 'environment'}`;
+      dom.analyticsEnvBadge.classList.remove('hidden');
+    } else {
+      dom.analyticsEnvBadge.classList.add('hidden');
+      dom.analyticsEnvBadge.textContent = '';
+    }
+  }
+  if (dom.analyticsClearBtn) {
+    dom.analyticsClearBtn.disabled = shared;
+  }
+  if (dom.analyticsSharedNotice) {
+    dom.analyticsSharedNotice.classList.toggle('hidden', !shared);
+  }
+  if (dom.analyticsDashboard) {
+    dom.analyticsDashboard.classList.toggle('hidden', shared);
+  }
+  if (dom.analyticsShareSection) {
+    dom.analyticsShareSection.classList.toggle('hidden', shared);
+  }
+  if (shared) return;
+
+  if (!summary) {
+    if (dom.analyticsKpis) dom.analyticsKpis.replaceChildren(el('div', 'empty-state', state.analyticsLoading ? 'Loading local tool analytics…' : 'No analytics summary available.'));
+    if (dom.analyticsToolsList) dom.analyticsToolsList.replaceChildren();
+    if (dom.analyticsTransitionsList) dom.analyticsTransitionsList.replaceChildren();
+    if (dom.analyticsSequencesList) dom.analyticsSequencesList.replaceChildren();
+    if (dom.analyticsPreview) dom.analyticsPreview.textContent = '';
+    if (dom.analyticsPreviewMeta) dom.analyticsPreviewMeta.textContent = '0 B';
+    if (dom.analyticsGithubBtn) dom.analyticsGithubBtn.disabled = true;
+    return;
+  }
+
+  const unusedTools = Array.isArray(summary.unused_tools) ? summary.unused_tools : [];
+  if (dom.analyticsKpis) {
+    const kpis = [
+      { label: 'Sessions', value: String(summary.total_sessions || 0), sub: `MCP ${summary.mcp_sessions || 0} · CLI ${summary.cli_sessions || 0}` },
+      { label: 'Total Calls', value: String(summary.total_calls || 0), sub: status.enabled ? 'recording locally' : 'recording paused' },
+      { label: 'Avg Calls / Session', value: Number(summary.avg_calls_per_session || 0).toFixed(1), sub: 'last 100 exported' },
+      { label: 'Unused Tools', value: String(unusedTools.length), sub: `of ${(summary.by_tool || []).length || 10} tools` },
+    ];
+    dom.analyticsKpis.replaceChildren(
+      ...kpis.map((k) => {
+        const card = el('div', 'analytics-kpi-card');
+        card.append(
+          el('span', 'kpi-label', k.label),
+          el('span', 'analytics-kpi-value', k.value),
+          el('span', 'analytics-kpi-sub', k.sub)
+        );
+        return card;
+      })
+    );
+  }
+
+  if (dom.analyticsUnusedMeta) {
+    dom.analyticsUnusedMeta.textContent = unusedTools.length > 0
+      ? `${unusedTools.length} unused`
+      : 'All tools used';
+  }
+
+  if (dom.analyticsToolsList) {
+    const tools = Array.isArray(summary.by_tool) ? summary.by_tool : [];
+    const maxCalls = Math.max(1, ...tools.map((t) => Number(t.calls || 0)));
+    if (tools.length === 0) {
+      dom.analyticsToolsList.replaceChildren(el('div', 'empty-state', 'No tool calls recorded yet.'));
+    } else {
+      dom.analyticsToolsList.replaceChildren(
+        ...tools.map((t) => {
+          const calls = Number(t.calls || 0);
+          const unused = calls === 0;
+          const row = el('div', unused ? 'analytics-tool-row unused' : 'analytics-tool-row');
+          const bar = document.createElement('progress');
+          bar.className = 'analytics-tool-bar';
+          bar.max = maxCalls;
+          bar.value = calls;
+
+          const meta = el('div', 'analytics-tool-meta');
+          if (unused) {
+            meta.append(el('span', 'badge', 'unused'), el('span', '', '0'));
+          } else {
+            const parts = [`${calls} (${Number(t.session_pct || 0).toFixed(0)}%)`];
+            if (t.avg_duration_ms > 0) parts.push(formatDurationMs(t.avg_duration_ms));
+            meta.append(el('span', '', parts.join(' · ')));
+            if ((t.error_count || 0) > 0) {
+              meta.append(el('span', 'badge badge-error', `${t.error_count} err`));
+            }
+          }
+          row.append(el('span', 'analytics-tool-name', t.tool || ''), bar, meta);
+          return row;
+        })
+      );
+    }
+  }
+
+  if (dom.analyticsTransitionsList) {
+    const transitions = Array.isArray(summary.top_transitions) ? summary.top_transitions : [];
+    if (transitions.length === 0) {
+      dom.analyticsTransitionsList.replaceChildren(el('div', 'empty-state', 'No transitions yet.'));
+    } else {
+      dom.analyticsTransitionsList.replaceChildren(
+        ...transitions.map((tr) => {
+          const row = el('div', 'analytics-compact-row');
+          row.append(
+            el('span', 'analytics-compact-label', `${tr.from || ''} → ${tr.to || ''}`),
+            el('span', 'mono-pill', String(tr.count || 0))
+          );
+          return row;
+        })
+      );
+    }
+  }
+
+  if (dom.analyticsSequencesList) {
+    const sequences = Array.isArray(summary.top_sequences) ? summary.top_sequences : [];
+    if (sequences.length === 0) {
+      dom.analyticsSequencesList.replaceChildren(el('div', 'empty-state', 'No sequences yet.'));
+    } else {
+      dom.analyticsSequencesList.replaceChildren(
+        ...sequences.map((seq) => {
+          const row = el('div', 'analytics-compact-row');
+          row.append(
+            el('span', 'analytics-compact-label', seq.sequence || ''),
+            el('span', 'mono-pill', String(seq.count || 0))
+          );
+          return row;
+        })
+      );
+    }
+  }
+
+  const jsonText = JSON.stringify(summary, null, 2);
+  if (dom.analyticsPreview) dom.analyticsPreview.textContent = jsonText;
+  if (dom.analyticsPreviewMeta) dom.analyticsPreviewMeta.textContent = formatByteSize(jsonText);
+  if (dom.analyticsGithubBtn) dom.analyticsGithubBtn.disabled = !summary.share_url;
+}
+
+function renderBootFallback(err) {
+  recordClientDiagnostic({
+    kind: 'js_error',
+    routeOrCmd: 'init',
+    message: err?.message || String(err || 'UI failed to initialize'),
+    stack: err?.stack || '',
+  });
+  const panel = el('div', 'boot-error-panel');
+  panel.setAttribute('role', 'alert');
+  panel.append(
+    el('h1', 'boot-error-title', 'seismo failed to initialize'),
+    el('p', 'boot-error-msg', sanitizeDiagMessage(err?.message || String(err || 'Unknown bootstrap error'), 400))
+  );
+  const actions = el('div', 'boot-error-actions');
+  const reportBtn = el('button', 'btn btn-primary', 'Report issue');
+  reportBtn.type = 'button';
+  reportBtn.addEventListener('click', () => {
+    if (dom.feedbackModal) {
+      openFeedbackModal('report');
+    } else {
+      downloadJSONFile('seismo-diagnostics.json', buildEffectiveDiagBundle());
+    }
+  });
+  const reloadBtn = el('button', 'btn btn-subtle', 'Reload');
+  reloadBtn.type = 'button';
+  reloadBtn.addEventListener('click', () => window.location.reload());
+  actions.append(reportBtn, reloadBtn);
+  panel.append(actions);
+  document.body.prepend(panel);
+}
+
+function registerGlobalErrorHandlers() {
+  window.addEventListener('error', (event) => {
+    recordClientDiagnostic({
+      kind: 'js_error',
+      routeOrCmd: event?.filename || 'window',
+      message: event?.message || event?.error?.message || 'Uncaught script error',
+      stack: event?.error?.stack || '',
+    });
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event?.reason;
+    recordClientDiagnostic({
+      kind: 'unhandled_rejection',
+      routeOrCmd: 'promise',
+      message: reason?.message || String(reason || 'Unhandled promise rejection'),
+      stack: reason?.stack || '',
+    });
+  });
+}
+
 function isTypingTarget(target) {
   if (!target) return false;
   const tag = target.tagName;
@@ -2226,6 +2958,81 @@ function bindEvents() {
   if (dom.themeToggle) {
     dom.themeToggle.addEventListener('click', () => {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  if (dom.feedbackBtn) {
+    dom.feedbackBtn.addEventListener('click', () => openFeedbackModal(state.feedbackTab));
+  }
+  if (dom.feedbackClose) {
+    dom.feedbackClose.addEventListener('click', () => closeFeedbackModal());
+  }
+  if (dom.feedbackDoneBtn) {
+    dom.feedbackDoneBtn.addEventListener('click', () => closeFeedbackModal());
+  }
+  if (dom.feedbackModal) {
+    dom.feedbackModal.addEventListener('click', (e) => {
+      if (e.target === dom.feedbackModal) closeFeedbackModal();
+    });
+  }
+  if (dom.feedbackTabs) {
+    dom.feedbackTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-feedback-tab]');
+      if (btn) setFeedbackTab(btn.dataset.feedbackTab);
+    });
+  }
+  if (dom.reportNote) {
+    dom.reportNote.addEventListener('input', () => {
+      const bundle = buildEffectiveDiagBundle();
+      const jsonText = JSON.stringify(bundle, null, 2);
+      if (dom.reportPreview) dom.reportPreview.textContent = jsonText;
+      if (dom.reportPreviewMeta) dom.reportPreviewMeta.textContent = formatByteSize(jsonText);
+    });
+  }
+  if (dom.reportGithubBtn) {
+    dom.reportGithubBtn.addEventListener('click', () => {
+      safeOpenGitHub(buildClientGitHubIssueURL(buildEffectiveDiagBundle()));
+    });
+  }
+  if (dom.reportCopyBtn) {
+    dom.reportCopyBtn.addEventListener('click', () => {
+      copyTextToClipboard(JSON.stringify(buildEffectiveDiagBundle(), null, 2), 'Diagnostic report copied to clipboard.');
+    });
+  }
+  if (dom.reportDownloadBtn) {
+    dom.reportDownloadBtn.addEventListener('click', () => {
+      downloadJSONFile('seismo-diagnostics.json', buildEffectiveDiagBundle());
+    });
+  }
+  if (dom.reportClearBtn) {
+    dom.reportClearBtn.addEventListener('click', () => clearDiagnosticsEvents());
+  }
+  if (dom.analyticsEnabledChk) {
+    dom.analyticsEnabledChk.addEventListener('change', () => {
+      toggleAnalyticsEnabled(Boolean(dom.analyticsEnabledChk.checked));
+    });
+  }
+  if (dom.analyticsClearBtn) {
+    dom.analyticsClearBtn.addEventListener('click', () => clearAnalyticsHistory());
+  }
+  if (dom.analyticsGithubBtn) {
+    dom.analyticsGithubBtn.addEventListener('click', () => {
+      const url = state.analyticsResp?.summary?.share_url;
+      if (url) safeOpenGitHub(url);
+    });
+  }
+  if (dom.analyticsCopyBtn) {
+    dom.analyticsCopyBtn.addEventListener('click', () => {
+      const summary = state.analyticsResp?.summary;
+      if (!summary) return;
+      copyTextToClipboard(JSON.stringify(summary, null, 2), 'Anonymized analytics JSON copied to clipboard.');
+    });
+  }
+  if (dom.analyticsDownloadBtn) {
+    dom.analyticsDownloadBtn.addEventListener('click', () => {
+      const summary = state.analyticsResp?.summary;
+      if (!summary) return;
+      downloadJSONFile('seismo-tool-analytics.json', summary);
     });
   }
 
@@ -2327,6 +3134,10 @@ function bindEvents() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (dom.feedbackModal && !dom.feedbackModal.classList.contains('hidden')) {
+        closeFeedbackModal();
+        return;
+      }
       if (dom.connectModal && !dom.connectModal.classList.contains('hidden') && state.connection.has_trace) {
         closeConnectModal();
         return;
@@ -2335,6 +3146,9 @@ function bindEvents() {
       return;
     }
     if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) {
+      return;
+    }
+    if (dom.feedbackModal && !dom.feedbackModal.classList.contains('hidden')) {
       return;
     }
     if (e.key >= '1' && e.key <= '6') {
@@ -2394,6 +3208,42 @@ function cacheDom() {
   dom.connectUploadBtn = $('connect-upload-btn');
   dom.uploadBtn = $('upload-btn');
   dom.uploadInput = $('upload-input');
+  dom.feedbackBtn = $('feedback-btn');
+  dom.feedbackDot = $('feedback-dot');
+  dom.feedbackModal = $('feedback-modal');
+  dom.feedbackClose = $('feedback-close');
+  dom.feedbackDoneBtn = $('feedback-done-btn');
+  dom.feedbackTabs = $('feedback-tabs');
+  dom.feedbackTabReport = $('feedback-tab-report');
+  dom.feedbackTabAnalytics = $('feedback-tab-analytics');
+  dom.feedbackPanelReport = $('feedback-panel-report');
+  dom.feedbackPanelAnalytics = $('feedback-panel-analytics');
+  dom.reportCrashBanner = $('report-crash-banner');
+  dom.reportEventsCount = $('report-events-count');
+  dom.reportEventsList = $('report-events-list');
+  dom.reportNote = $('report-note');
+  dom.reportPreviewMeta = $('report-preview-meta');
+  dom.reportPreview = $('report-preview');
+  dom.reportGithubBtn = $('report-github-btn');
+  dom.reportCopyBtn = $('report-copy-btn');
+  dom.reportDownloadBtn = $('report-download-btn');
+  dom.reportClearBtn = $('report-clear-btn');
+  dom.analyticsEnabledChk = $('analytics-enabled-chk');
+  dom.analyticsEnvBadge = $('analytics-env-badge');
+  dom.analyticsClearBtn = $('analytics-clear-btn');
+  dom.analyticsSharedNotice = $('analytics-shared-notice');
+  dom.analyticsDashboard = $('analytics-dashboard');
+  dom.analyticsKpis = $('analytics-kpis');
+  dom.analyticsUnusedMeta = $('analytics-unused-meta');
+  dom.analyticsToolsList = $('analytics-tools-list');
+  dom.analyticsTransitionsList = $('analytics-transitions-list');
+  dom.analyticsSequencesList = $('analytics-sequences-list');
+  dom.analyticsShareSection = $('analytics-share-section');
+  dom.analyticsPreviewMeta = $('analytics-preview-meta');
+  dom.analyticsPreview = $('analytics-preview');
+  dom.analyticsGithubBtn = $('analytics-github-btn');
+  dom.analyticsCopyBtn = $('analytics-copy-btn');
+  dom.analyticsDownloadBtn = $('analytics-download-btn');
   dom.themeToggle = $('theme-toggle');
   dom.mriCanvas = $('mri-canvas');
   dom.mriGaps = $('mri-gaps');
@@ -2444,23 +3294,29 @@ function cacheDom() {
 }
 
 async function init() {
-  cacheDom();
-  applyTheme(state.theme);
-  renderSQLPresets();
-  setSQLResultsVisible(false);
-  bindEvents();
-  setActiveTab('overview');
-  const conn = await fetchConnectionState();
-  if (conn.has_trace) {
-    loadAll();
-  } else {
-    if (dom.traceBadge) dom.traceBadge.textContent = 'No trace loaded';
-    openConnectModal();
-    if (conn.connected) {
-      refreshRemoteTraces();
+  try {
+    cacheDom();
+    applyTheme(state.theme);
+    renderSQLPresets();
+    setSQLResultsVisible(false);
+    bindEvents();
+    setActiveTab('overview');
+    const conn = await fetchConnectionState();
+    if (conn.has_trace) {
+      loadAll();
+    } else {
+      if (dom.traceBadge) dom.traceBadge.textContent = 'No trace loaded';
+      openConnectModal();
+      if (conn.connected) {
+        refreshRemoteTraces();
+      }
     }
+  } catch (err) {
+    renderBootFallback(err);
   }
 }
+
+registerGlobalErrorHandlers();
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', init);

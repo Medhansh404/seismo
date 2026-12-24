@@ -135,6 +135,8 @@ func (c *MLflowConnector) FetchHeaders(ctx context.Context, traceID string) ([]m
 	return headers, nil
 }
 
+var _ BatchPayloadFetcher = (*MLflowConnector)(nil)
+
 // FetchPayload lazily extracts input and output payload bodies for a single span.
 func (c *MLflowConnector) FetchPayload(ctx context.Context, ref model.PayloadRef) (RawPayload, error) {
 	traceID := strings.TrimSpace(ref.TraceID)
@@ -160,6 +162,46 @@ func (c *MLflowConnector) FetchPayload(ctx context.Context, ref model.PayloadRef
 		}, nil
 	}
 	return RawPayload{}, fmt.Errorf("mlflow: span %q not found in trace %q", spanID, traceID)
+}
+
+// FetchPayloads fetches each unique MLflow trace once and extracts all requested spans.
+func (c *MLflowConnector) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	byTrace := make(map[string]map[string]struct{})
+	var traceOrder []string
+	for _, ref := range refs {
+		tid := strings.TrimSpace(ref.TraceID)
+		sid := strings.TrimSpace(ref.SpanID)
+		if tid == "" || sid == "" {
+			continue
+		}
+		if _, ok := byTrace[tid]; !ok {
+			byTrace[tid] = make(map[string]struct{})
+			traceOrder = append(traceOrder, tid)
+		}
+		byTrace[tid][sid] = struct{}{}
+	}
+
+	out := make(map[string]RawPayload, len(refs))
+	for _, tid := range traceOrder {
+		spans, err := c.mlfFetchRawSpans(ctx, tid)
+		if err != nil {
+			return out, err
+		}
+		wanted := byTrace[tid]
+		for _, sp := range spans {
+			sid := mlfSpanID(sp)
+			if _, ok := wanted[sid]; !ok {
+				continue
+			}
+			attrs := mlfDecodeAttrs(sp.Attributes)
+			out[sid] = RawPayload{
+				SpanID: sid,
+				Input:  firstAttr(attrs, "mlflow.spanInputs", "input.value", "gen_ai.prompt"),
+				Output: firstAttr(attrs, "mlflow.spanOutputs", "output.value", "gen_ai.completion"),
+			}
+		}
+	}
+	return out, nil
 }
 
 func (c *MLflowConnector) mlfFetchRawSpans(ctx context.Context, traceID string) ([]mlfSpan, error) {

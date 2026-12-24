@@ -830,30 +830,44 @@ func (c *LangfuseConnector) FetchPayload(ctx context.Context, ref model.PayloadR
 	if spanID == "" {
 		return RawPayload{}, errors.New("span_id is required")
 	}
-	var obs lfObservation
-	if err := c.lfGetJSON(ctx, "/api/public/observations/"+url.PathEscape(spanID), &obs); err != nil {
+	var raw json.RawMessage
+	if err := c.lfGetJSON(ctx, "/api/public/observations/"+url.PathEscape(spanID), &raw); err != nil {
 		if !lfIsUnsupportedEndpoint(err) {
 			return RawPayload{}, err
 		}
 		var v2Err error
-		obs, v2Err = c.fetchPayloadV2(ctx, spanID, ref.TraceID)
+		raw, v2Err = c.fetchPayloadV2(ctx, spanID, ref.TraceID)
 		if v2Err != nil {
 			return RawPayload{}, v2Err
 		}
+	}
+	var obs lfObservation
+	if err := json.Unmarshal(raw, &obs); err != nil {
+		return RawPayload{}, fmt.Errorf("langfuse decode observation: %w", err)
 	}
 	id := obs.ID
 	if id == "" {
 		id = spanID
 	}
+	inBody := lfRawToString(obs.Input)
+	outBody := lfRawToString(obs.Output)
+	if inBody == "" {
+		inBody = lfNestedAttrFallback(obs.Metadata, "input.value", "gen_ai.prompt", "gen_ai.input.messages", "gcp.vertex.agent.llm_request", "gcp.vertex.agent.tool_call_args")
+	}
+	if outBody == "" {
+		outBody = lfNestedAttrFallback(obs.Metadata, "output.value", "gen_ai.completion", "gen_ai.output.messages", "gcp.vertex.agent.llm_response", "gcp.vertex.agent.tool_response")
+	}
 	return RawPayload{
-		SpanID:   id,
-		Input:    lfRawToString(obs.Input),
-		Output:   lfRawToString(obs.Output),
-		Metadata: lfStringMap(obs.Metadata),
+		SpanID:        id,
+		Input:         inBody,
+		Output:        outBody,
+		Metadata:      lfStringMap(obs.Metadata),
+		StatusMessage: strings.TrimSpace(obs.StatusMessage),
+		RawJSON:       raw,
 	}, nil
 }
 
-func (c *LangfuseConnector) fetchPayloadV2(ctx context.Context, spanID, traceID string) (lfObservation, error) {
+func (c *LangfuseConnector) fetchPayloadV2(ctx context.Context, spanID, traceID string) (json.RawMessage, error) {
 	filterBytes, err := json.Marshal([]lfV2Filter{{
 		Type:     "string",
 		Column:   "id",
@@ -861,7 +875,7 @@ func (c *LangfuseConnector) fetchPayloadV2(ctx context.Context, spanID, traceID 
 		Value:    spanID,
 	}})
 	if err != nil {
-		return lfObservation{}, fmt.Errorf("langfuse encode v2 filter: %w", err)
+		return nil, fmt.Errorf("langfuse encode v2 filter: %w", err)
 	}
 	q := url.Values{}
 	q.Set("fields", "core,io,metadata")
@@ -871,12 +885,14 @@ func (c *LangfuseConnector) fetchPayloadV2(ctx context.Context, spanID, traceID 
 	}
 	q.Set("filter", string(filterBytes))
 
-	var resp lfObservationsResponse
+	var resp struct {
+		Data []json.RawMessage `json:"data"`
+	}
 	if err := c.lfGetJSON(ctx, "/api/public/v2/observations?"+q.Encode(), &resp); err != nil {
-		return lfObservation{}, err
+		return nil, err
 	}
 	if len(resp.Data) == 0 {
-		return lfObservation{}, fmt.Errorf("langfuse observation %q not found", spanID)
+		return nil, fmt.Errorf("langfuse observation %q not found", spanID)
 	}
 	return resp.Data[0], nil
 }
@@ -1401,10 +1417,57 @@ func lfStringMap(src map[string]any) map[string]string {
 			out[k] = strconv.FormatFloat(val, 'f', -1, 64)
 		case bool:
 			out[k] = strconv.FormatBool(val)
+		case map[string]any, []any:
+			if b, err := json.Marshal(val); err == nil {
+				out[k] = string(b)
+			}
+		default:
+			if b, err := json.Marshal(val); err == nil {
+				out[k] = string(b)
+			}
 		}
 	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+func lfNestedAttrFallback(meta map[string]any, keys ...string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	rawAttrs, ok := meta["attributes"]
+	if !ok || rawAttrs == nil {
+		return ""
+	}
+	var attrs map[string]any
+	switch v := rawAttrs.(type) {
+	case map[string]any:
+		attrs = v
+	case string:
+		_ = json.Unmarshal([]byte(v), &attrs)
+	}
+	if len(attrs) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		val, exists := attrs[k]
+		if !exists || val == nil {
+			continue
+		}
+		switch typed := val.(type) {
+		case string:
+			if s := strings.TrimSpace(typed); s != "" {
+				return s
+			}
+		default:
+			if b, err := json.Marshal(typed); err == nil {
+				if s := strings.TrimSpace(string(b)); s != "" && s != "null" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
 }

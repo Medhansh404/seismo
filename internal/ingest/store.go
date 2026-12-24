@@ -214,6 +214,43 @@ func (s *MemoryStore) FetchPayload(ctx context.Context, ref model.PayloadRef) (R
 	return cloned, nil
 }
 
+var _ BatchPayloadFetcher = (*MemoryStore)(nil)
+
+// FetchPayloads returns cloned payloads for refs under a single read lock.
+func (s *MemoryStore) FetchPayloads(ctx context.Context, refs []model.PayloadRef) (map[string]RawPayload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	now := s.now()
+	out := make(map[string]RawPayload, len(refs))
+	hasExpired := false
+
+	s.mu.RLock()
+	for _, ref := range refs {
+		if ref.TraceID == "" || ref.SpanID == "" {
+			continue
+		}
+		entry, ok := s.traces[ref.TraceID]
+		if !ok {
+			continue
+		}
+		if s.storeIsExpired(entry, now) {
+			hasExpired = true
+			continue
+		}
+		if payload, exists := entry.payloads[ref.SpanID]; exists {
+			out[ref.SpanID] = storeClonePayload(payload)
+		}
+	}
+	s.mu.RUnlock()
+
+	if hasExpired {
+		s.storePruneExpired()
+	}
+	return out, nil
+}
+
 // ExportJSONL writes all span headers of traceID as newline-delimited JSON.
 func (s *MemoryStore) ExportJSONL(traceID string, w io.Writer) error {
 	headers, err := s.FetchHeaders(context.Background(), traceID)
@@ -340,6 +377,9 @@ func storeClonePayload(p RawPayload) RawPayload {
 			meta[k] = v
 		}
 		p.Metadata = meta
+	}
+	if p.RawJSON != nil {
+		p.RawJSON = append(json.RawMessage(nil), p.RawJSON...)
 	}
 	return p
 }

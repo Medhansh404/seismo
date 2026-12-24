@@ -10,6 +10,7 @@ This directory records the foundational architectural decisions for `seismo` (`g
 | [ADR-0002](0002-security-and-pii-redaction-model.md) | Security Posture and Default-On PII/Secret Redaction Model | Accepted | 2026-12-16 |
 | [ADR-0003](0003-multi-scale-long-horizon-trace-profiling.md) | Multi-Scale Long-Horizon Trace Profiling (Header-First + Zoom 0–3) | Accepted | 2026-12-16 |
 | [ADR-0004](0004-agent-nativeness-protocol-and-benchmark.md) | Agent-Nativeness Protocol, Token Budgets, and Evaluation Suite | Accepted | 2026-12-16 |
+| [ADR-0005](0005-diagnostics-and-local-tool-analytics.md) | Sanitized Diagnostics Reporting and Local-First Allowlist Tool Analytics | Accepted | 2026-12-24 |
 
 ## Status Definitions
 

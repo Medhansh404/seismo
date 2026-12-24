@@ -28,7 +28,7 @@ Both **human engineers** and **debugging agents** need a profiling model that sc
   - Health: `Status` (`ok`, `error`, `unset`), `ErrorSignature`
   - Compact `Attributes` and a lazy pointer **`PayloadRef`** (`Backend`, `TraceID`, `SpanID`, `InputBytes`, `OutputBytes`, `Loaded`)
 - **Memory footprint**: At ~200 bytes per span, a 100,000-span run occupies ~20 MB in memory, allowing instant local indexing, SQL/statistical aggregation, and 60fps rendering.
-- **Lazy Payload Dereferencing**: Raw prompt, completion, and tool-output blobs are **never** fetched during Zoom 0, Zoom 1, or Zoom 2. They are fetched on demand from the upstream connector or local OTLP store via `PayloadRef` only when a user or agent explicitly requests a Zoom 3 slice for a specific span.
+- **Lazy Payload Dereferencing**: Raw prompt, completion, and tool-output blobs are **never** fetched during Zoom 0, Zoom 1, or Zoom 2. They are fetched on demand from the upstream connector or local OTLP store via `PayloadRef` only when a user or agent explicitly requests a Zoom 3 slice. An ephemeral RAM-only bounded LRU payload cache, singleflight request coalescing, and async lookahead prefetching accelerate repeated and neighboring reads without ever persisting payloads to disk ([ADR-0002](0002-security-and-pii-redaction-model.md)). Backends may implement an optional `BatchPayloadFetcher` push-down for multi-span reads, and local JSONL files use O(1) byte-offset indexing.
 - **Lossless, Reliable Header Loading**: Long-horizon trace ingestion pairs fast concurrent fetching with lossless completeness—adapting, retrying, and checkpointing through slow or intermittently failing upstream backends (Langfuse, OTel, etc.) rather than failing early or silently truncating—and only surfaces an explicit partial/error state (never marking a load or cache complete) when the connected backend is genuinely down or unrecoverable.
 
 ### 2. Unified Zoom 0–3 Progressive Profiling Model
@@ -69,8 +69,10 @@ Breaks a long-horizon run into navigable behavioral units:
 
 #### Zoom 3 — Redacted Payload Slice
 
-- Fetches the raw payload lazily via `PayloadRef` for one or a few culprit spans.
-- Returns **line- and byte-bounded** slices or prompt/tool diffs, passed through the default-on outbound PII/secret redactor ([ADR-0002](0002-security-and-pii-redaction-model.md)).
+- Supports **bounded multi-span sliding-window & between-spans slicing**: either centered around a target span via `before`/`after` neighbors, or over an inclusive chronological range `[span_id .. to_span]`. Hard caps enforce span count (default `10`, max `25`) and total bytes (default `16KB`, max `256KB`) alongside line bounds.
+- Defaults to **signal-first compact readable rendering** in both CLI and MCP (thinking/reasoning, input with system-prompt deduplication, output/tool-calls, error, and metadata) to avoid noisy escaped JSON-in-JSON; structured JSON remains opt-in.
+- Performs **bounded recursive extraction** inside unknown span schemas (iterative walk over nested JSON, attributes, metadata, and events; max depth `8` / `256` nodes) plus **priority-ordered child-span descent** (default depth `3`, guided by header `PayloadRef` byte hints and error status) when a wrapper span is empty.
+- Reuses an **ephemeral RAM-only bounded LRU payload cache** with singleflight coalescing, async lookahead prefetching, optional `BatchPayloadFetcher` push-down, O(1) JSONL byte-offset indexing, and per-call latency tracking. Payloads are never persisted to disk and always pass through the default-on outbound PII/secret redactor ([ADR-0002](0002-security-and-pii-redaction-model.md)).
 
 ## Alternatives Considered
 
@@ -85,6 +87,7 @@ Breaks a long-horizon run into navigable behavioral units:
   - Idle-gap folding and `AnomalyBookmark`s eliminate manual scrolling to find where a run went wrong.
   - Compressed state graphs make agent loops and cost-dominant transitions immediately obvious to both humans and LLMs.
   - Dual-currency flamegraphs unify latency profiling and token/cost profiling in a single mental model.
+  - Bounded multi-span Zoom 3 slices with compact rendering, RAM-only LRU caching, and child-span descent cut redundant fetches and avoid noisy JSON-in-JSON while keeping payloads ephemeral.
 - **Negative / Trade-offs**:
   - Analytical queries over raw prompt *text* (e.g., full-text regex search across all 100k prompts) cannot run locally without fetching payloads.
   - Heuristic thresholds for `IdleGap`, `Episode` segmentation, and `AnomalyBookmark` detectors require careful tuning across diverse agent workloads.

@@ -10,11 +10,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/Medhansh404/seismo/internal/analytics"
 	"github.com/Medhansh404/seismo/internal/ingest"
 	"github.com/Medhansh404/seismo/internal/mcp"
 	"github.com/Medhansh404/seismo/internal/model"
@@ -27,6 +30,10 @@ const (
 	defaultFetchTimeout = time.Duration(0)
 	defaultSliceTimeout = 60 * time.Second
 )
+
+var cliAnalyticsStore = func() *analytics.Store {
+	return analytics.NewStore("")
+}
 
 // Run executes the seismo CLI using os.Stdin and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -50,29 +57,33 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "version":
 		return runVersion(rest, stdout, stderr)
 	case "triage":
-		return runTriage(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runTriage)
 	case "profile":
-		return runProfile(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runProfile)
 	case "hotspots":
-		return runHotspots(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runHotspots)
 	case "errors":
-		return runErrors(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runErrors)
 	case "episodes":
-		return runEpisodes(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runEpisodes)
 	case "graph":
-		return runGraph(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runGraph)
 	case "diff":
-		return runDiff(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runDiff)
 	case "span":
-		return runSpan(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runSpan)
 	case "ingest":
 		return runIngest(rest, stdout, stderr)
 	case "cache":
 		return runCache(rest, stdout, stderr)
+	case "analytics":
+		return runAnalytics(rest, stdout, stderr)
+	case "report":
+		return runReport(rest, stdout, stderr)
 	case "slice":
-		return runSlice(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runSlice)
 	case "sql":
-		return runSQL(rest, stdout, stderr)
+		return runAnalyticalVerb(cmd, rest, stdout, stderr, runSQL)
 	case "mcp":
 		return runMCP(rest, stdin, stdout, stderr)
 	case "ui":
@@ -81,6 +92,209 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stderr, "seismo: unknown command %q\nRun 'seismo help' for usage.\n", cmd)
 	return 2
+}
+
+func runAnalyticalVerb(cmd string, args []string, stdout, stderr io.Writer, fn func([]string, io.Writer, io.Writer) int) int {
+	start := time.Now()
+	code := fn(args, stdout, stderr)
+	if !hasHelpFlag(args) {
+		if st := cliAnalyticsStore(); st != nil {
+			_ = st.RecordCLI(buildCLIAnalyticsInput(cmd, args, time.Since(start).Milliseconds(), code))
+		}
+	}
+	return code
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "-h" || arg == "--help" || arg == "-help" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCLIAnalyticsInput(cmd string, args []string, durMs int64, code int) analytics.CallInput {
+	var (
+		filePath     string
+		basePath     string
+		headPath     string
+		backend      string
+		traceID      string
+		by           string
+		toID         string
+		before       int
+		after        int
+		around       int
+		asJSON       bool
+		compact      bool
+		fastSet      bool
+		fastVal      bool
+		noRedactSet  bool
+		noRedactVal  bool
+		hasLimit     bool
+		hasThreshold bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		raw := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		name, val, hasEq := strings.Cut(raw, "=")
+		switch name {
+		case "json":
+			asJSON = parseCLIBoolFlag(val, hasEq)
+		case "compact":
+			compact = parseCLIBoolFlag(val, hasEq)
+		case "no-redact":
+			noRedactSet = true
+			noRedactVal = parseCLIBoolFlag(val, hasEq)
+		case "fast":
+			fastSet = true
+			fastVal = parseCLIBoolFlag(val, hasEq)
+		case "h", "help":
+		case "file", "base", "head", "backend", "trace", "by", "limit", "idle-threshold", "to-id", "before", "after", "around":
+			if !hasEq && i+1 < len(args) {
+				i++
+				val = args[i]
+			}
+			switch name {
+			case "file":
+				filePath = strings.TrimSpace(val)
+			case "base":
+				basePath = strings.TrimSpace(val)
+			case "head":
+				headPath = strings.TrimSpace(val)
+			case "backend":
+				backend = strings.TrimSpace(val)
+			case "trace":
+				traceID = strings.TrimSpace(val)
+			case "by":
+				by = strings.TrimSpace(val)
+			case "limit":
+				hasLimit = true
+			case "idle-threshold":
+				hasThreshold = true
+			case "to-id":
+				toID = strings.TrimSpace(val)
+			case "before":
+				if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+					before = n
+				}
+			case "after":
+				if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+					after = n
+				}
+			case "around":
+				if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+					around = n
+				}
+			}
+		default:
+			if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		}
+	}
+
+	var sourceKind, targetKey string
+	if cmd == "diff" {
+		hasFile := basePath != "" || headPath != ""
+		sourceKind = analytics.NormalizeSourceKind(backend, hasFile)
+		if hasFile {
+			var cleanBase, cleanHead string
+			if basePath != "" {
+				cleanBase = filepath.Clean(basePath)
+			}
+			if headPath != "" {
+				cleanHead = filepath.Clean(headPath)
+			}
+			targetKey = "diff:file:" + cleanBase + "->" + cleanHead
+		}
+	} else {
+		hasFile := filePath != ""
+		sourceKind = analytics.NormalizeSourceKind(backend, hasFile)
+		switch {
+		case backend != "" && traceID != "":
+			targetKey = "backend:" + strings.ToLower(backend) + ":" + traceID
+		case hasFile:
+			targetKey = "file:" + filepath.Clean(filePath)
+		case backend != "":
+			targetKey = "backend:" + strings.ToLower(backend)
+		}
+	}
+
+	var flags analytics.CallFlags
+	if asJSON {
+		flags.Format = "json"
+	} else if compact {
+		flags.Format = "compact"
+	}
+	if cmd == "hotspots" && by != "" {
+		flags.HotspotsBy = by
+	}
+	if cmd == "slice" {
+		switch {
+		case toID != "":
+			flags.SliceMode = "range"
+		case before > 0 || after > 0 || around > 0:
+			flags.SliceMode = "window"
+		default:
+			flags.SliceMode = "single"
+		}
+		if noRedactSet {
+			v := noRedactVal
+			flags.NoRedact = &v
+		}
+	}
+	if fastSet {
+		v := fastVal
+		flags.Fast = &v
+	}
+	if hasLimit {
+		v := true
+		flags.HasLimit = &v
+	}
+	if hasThreshold {
+		v := true
+		flags.HasThreshold = &v
+	}
+
+	errKind := "none"
+	if code == 2 {
+		errKind = "bad_args"
+	} else if code != 0 {
+		errKind = "load_error"
+	}
+
+	return analytics.CallInput{
+		Tool:       cmd,
+		TargetKey:  targetKey,
+		DurationMs: durMs,
+		OK:         code == 0,
+		ErrorKind:  errKind,
+		SourceKind: sourceKind,
+		Flags:      flags,
+	}
+}
+
+func parseCLIBoolFlag(val string, hasEq bool) bool {
+	if !hasEq {
+		return true
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(val))
+	if err != nil {
+		return true
+	}
+	return b
 }
 
 func parseFlags(cmd, usage string, fs *flag.FlagSet, args []string, stdout, stderr io.Writer) (int, bool) {
@@ -796,23 +1010,30 @@ func runIngestOTLP(args []string, stdout, stderr io.Writer) int {
 }
 
 func runSlice(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: seismo slice (--file <path> | --backend <name> --trace <id>) --id <span_id> [--max-bytes 4096] [--max-lines 80] [--offset 0] [--timeout 60s] [--no-redact] [--json]"
+	const usage = "Usage: seismo slice (--file <path> | --backend <name> --trace <id> | --file <path> --backend <name>) --id <span_id> [--to-id <span_id>] [--before N] [--after N] [--around N] [--max-spans 10] [--max-total-bytes 16384] [--depth 3] [--max-bytes 4096] [--max-lines 80] [--offset 0] [--timeout 60s] [--no-redact] [--json]"
 	fs := flag.NewFlagSet("seismo slice", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to local trace file")
 	backend := fs.String("backend", "", "External backend: langfuse|langfuse-ch|langsmith|mlflow|tempo|clickhouse")
-	traceID := fs.String("trace", "", "Trace ID (required with --backend)")
+	traceID := fs.String("trace", "", "Trace ID (required with --backend when --file is omitted)")
 	baseURL := fs.String("url", "", "Backend base URL")
 	project := fs.String("project", "", "Project name/ID (LangSmith, Langfuse CH)")
 	experiment := fs.String("experiment", "", "Experiment ID (MLflow)")
 	database := fs.String("database", "", "Database name (ClickHouse, Langfuse CH)")
 	table := fs.String("table", "", "Table name (ClickHouse)")
-	spanID := fs.String("id", "", "Span ID to slice")
+	spanID := fs.String("id", "", "Span ID to slice (or window anchor)")
+	toSpanID := fs.String("to-id", "", "End span ID for an inclusive chronological range")
+	before := fs.Int("before", 0, "Preceding spans to include before anchor")
+	after := fs.Int("after", 0, "Following spans to include after anchor")
+	around := fs.Int("around", 0, "Symmetric window size (sets both --before and --after)")
+	maxSpans := fs.Int("max-spans", profiler.DefaultWindowMaxSpans, "Maximum spans to include in window or descent")
+	maxTotalBytes := fs.Int("max-total-bytes", ingest.SliceDefaultMaxTotalBytes, "Aggregate byte budget across window or descendants")
+	depth := fs.Int("depth", profiler.DefaultDescentDepth, "Max child-span descent depth for empty wrapper spans (0 disables)")
 	maxBytes := fs.Int("max-bytes", 4096, "Maximum bytes per input/output slice")
 	maxLines := fs.Int("max-lines", 80, "Maximum lines per input/output slice")
 	offset := fs.Int("offset", 0, "Byte offset into raw input/output")
 	timeout := fs.Duration("timeout", defaultSliceTimeout, "Timeout for fetching remote span payload")
 	noRedact := fs.Bool("no-redact", false, "Disable default outbound secret/PII redaction")
-	asJSON := fs.Bool("json", false, "Output PayloadSlice as JSON")
+	asJSON := fs.Bool("json", false, "Output PayloadSlice or PayloadWindow as JSON")
 
 	if code, ok := parseFlags("slice", usage, fs, args, stdout, stderr); !ok {
 		return code
@@ -822,54 +1043,206 @@ func runSlice(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	id := strings.TrimSpace(*spanID)
+	toID := strings.TrimSpace(*toSpanID)
 	hasFile := strings.TrimSpace(*filePath) != ""
 	hasBackend := strings.TrimSpace(*backend) != ""
-	if strings.TrimSpace(*spanID) == "" || hasFile == hasBackend {
-		fmt.Fprintf(stderr, "seismo slice: --id and exactly one of --file or --backend are required\n%s\n", usage)
+	if id == "" || (!hasFile && !hasBackend) {
+		fmt.Fprintf(stderr, "seismo slice: --id and at least one of --file or --backend are required\n%s\n", usage)
 		return 2
 	}
-	if hasBackend && strings.TrimSpace(*traceID) == "" {
-		fmt.Fprintf(stderr, "seismo slice: --trace is required with --backend\n%s\n", usage)
+	if hasBackend && !hasFile && strings.TrimSpace(*traceID) == "" {
+		fmt.Fprintf(stderr, "seismo slice: --trace is required with --backend when --file is omitted\n%s\n", usage)
 		return 2
 	}
 
-	var raw ingest.RawPayload
-	var err error
-	if hasFile {
-		raw, err = ingest.LoadPayloadFromFile(*filePath, *spanID)
-		if err != nil {
-			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
-			return 1
-		}
-	} else {
-		conn, cerr := buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
+	winBefore := max(0, *before)
+	winAfter := max(0, *after)
+	if *around > 0 {
+		winBefore = max(winBefore, *around)
+		winAfter = max(winAfter, *around)
+	}
+	descentDepth := max(0, *depth)
+	spanCap := *maxSpans
+	if spanCap <= 0 {
+		spanCap = profiler.DefaultWindowMaxSpans
+	} else if spanCap > profiler.HardWindowMaxSpans {
+		spanCap = profiler.HardWindowMaxSpans
+	}
+	totalByteCap := *maxTotalBytes
+	if totalByteCap <= 0 {
+		totalByteCap = ingest.SliceDefaultMaxTotalBytes
+	} else if totalByteCap > ingest.SliceHardMaxTotalBytes {
+		totalByteCap = ingest.SliceHardMaxTotalBytes
+	}
+
+	opts := ingest.SliceOptions{
+		MaxBytes:      *maxBytes,
+		MaxLines:      *maxLines,
+		OffsetBytes:   *offset,
+		MaxTotalBytes: totalByteCap,
+		NoRedact:      *noRedact,
+	}
+
+	var conn ingest.Connector
+	var ctx context.Context
+	var cancel context.CancelFunc
+	var stop context.CancelFunc
+	if hasBackend {
+		rawConn, cerr := buildConnector(*backend, *baseURL, *project, *experiment, *database, *table)
 		if cerr != nil {
 			fmt.Fprintf(stderr, "seismo slice: %v\n", cerr)
 			return 2
 		}
-		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		conn = rawConn
+		connBase, connHint := connectorMetaFromEnv(*backend, *baseURL)
+		if cached, cerr := ingest.NewCachedConnector(rawConn, ingest.DiskCacheConfig{
+			BaseURL:    connBase,
+			AccountKey: connHint,
+		}); cerr == nil {
+			conn = cached
+		}
+		var sigCtx context.Context
+		sigCtx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		ctx, cancel := context.WithTimeout(sigCtx, *timeout)
+		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
 		defer cancel()
-		raw, err = conn.FetchPayload(ctx, model.PayloadRef{
-			Backend: conn.Name(),
-			TraceID: *traceID,
-			SpanID:  *spanID,
-		})
+	} else {
+		ctx = context.Background()
+	}
+
+	totalStart := time.Now()
+	isWindow := toID != "" || winBefore > 0 || winAfter > 0
+	if isWindow {
+		return runSliceWindow(ctx, *filePath, conn, strings.TrimSpace(*traceID), id, toID, winBefore, winAfter, spanCap, descentDepth, opts, *asJSON, totalStart, stdout, stderr)
+	}
+	return runSliceSingle(ctx, *filePath, conn, strings.TrimSpace(*traceID), id, spanCap, descentDepth, opts, *asJSON, totalStart, stdout, stderr)
+}
+
+func runSliceSingle(ctx context.Context, filePath string, conn ingest.Connector, traceID, spanID string, maxSpans, depth int, opts ingest.SliceOptions, asJSON bool, totalStart time.Time, stdout, stderr io.Writer) int {
+	hasFile := strings.TrimSpace(filePath) != ""
+	hasBackend := conn != nil
+
+	var tr *profiler.Trace
+	var header *model.SpanHeader
+	var raw ingest.RawPayload
+	var err error
+	var spansFetched int
+
+	fetchStart := time.Now()
+	if hasBackend {
+		if hasFile {
+			tr, err = profiler.LoadFile(filePath)
+			if err != nil {
+				fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+				return 1
+			}
+			if h, ok := cliFindSpanHeader(tr, spanID); ok {
+				header = &h
+				traceID = firstNonEmpty(traceID, h.Payload.TraceID, h.TraceID, tr.TraceID)
+			} else {
+				traceID = firstNonEmpty(traceID, tr.TraceID)
+			}
+		}
+		ref := model.PayloadRef{Backend: conn.Name(), TraceID: traceID, SpanID: spanID}
+		if header != nil {
+			ref = cliPayloadRefForSpan(conn, traceID, *header)
+		}
+		payloads, fetchErrs, _, _ := ingest.FetchPayloadWindow(ctx, conn, nil, []model.PayloadRef{ref}, 1)
+		if ferr := fetchErrs[spanID]; ferr != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", ferr)
+			return 1
+		}
+		var ok bool
+		raw, ok = payloads[spanID]
+		if !ok {
+			fmt.Fprintf(stderr, "seismo slice: span %q payload not found\n", spanID)
+			return 1
+		}
+		spansFetched = len(payloads)
+	} else {
+		raw, err = ingest.LoadPayloadFromFile(filePath, spanID)
 		if err != nil {
 			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
 			return 1
 		}
+		spansFetched = 1
+	}
+	fetchMs := time.Since(fetchStart).Milliseconds()
+
+	sliced := ingest.SlicePayload(raw, opts)
+	if header != nil {
+		cliApplyHeaderMeta(&sliced, *header)
 	}
 
-	sliced := ingest.SlicePayload(raw, ingest.SliceOptions{
-		MaxBytes:    *maxBytes,
-		MaxLines:    *maxLines,
-		OffsetBytes: *offset,
-		NoRedact:    *noRedact,
-	})
+	if !sliced.HasContent() && depth > 0 {
+		if tr == nil {
+			if hasFile {
+				tr, _ = profiler.LoadFile(filePath)
+			} else if hasBackend && traceID != "" {
+				if headers, herr := conn.FetchHeaders(ctx, traceID); herr == nil {
+					tr, _ = profiler.NewTrace(traceID, conn.Name(), headers)
+				}
+			}
+		}
+		if tr != nil {
+			if header == nil {
+				if h, ok := cliFindSpanHeader(tr, spanID); ok {
+					cliApplyHeaderMeta(&sliced, h)
+				}
+			}
+			cands := profiler.SelectDescendants(tr, spanID, depth, maxSpans, nil)
+			if len(cands) > 0 {
+				descStart := time.Now()
+				descPayloads := cliFetchCandidatePayloads(ctx, filePath, conn, traceID, cands)
+				fetchMs += time.Since(descStart).Milliseconds()
+				spansFetched += len(descPayloads)
 
-	if *asJSON {
+				remBytes := opts.MaxTotalBytes
+				for _, cand := range cands {
+					if remBytes <= 0 {
+						break
+					}
+					rawDesc, ok := descPayloads[cand.Span.SpanID]
+					if !ok {
+						continue
+					}
+					descOpts := opts
+					if descOpts.MaxBytes > remBytes {
+						descOpts.MaxBytes = remBytes
+					}
+					desc := ingest.SlicePayload(rawDesc, descOpts)
+					if !desc.HasContent() {
+						continue
+					}
+					cliApplyHeaderMeta(&desc, cand.Span)
+					desc.Depth = cand.Depth
+					remBytes -= cliSliceContentBytes(desc)
+					if desc.Timing != nil {
+						if sliced.Timing == nil {
+							sliced.Timing = &ingest.SliceTiming{}
+						}
+						sliced.Timing.ExtractUs += desc.Timing.ExtractUs
+						sliced.Timing.RedactUs += desc.Timing.RedactUs
+						sliced.Timing.TokensEst += desc.Timing.TokensEst
+					}
+					sliced.Descendants = append(sliced.Descendants, desc)
+				}
+			}
+		}
+	}
+
+	if sliced.Timing == nil {
+		sliced.Timing = &ingest.SliceTiming{}
+	}
+	sliced.Timing.FetchMs = fetchMs
+	sliced.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+	sliced.Timing.SpansFetched = spansFetched
+	if sliced.Timing.TokensEst == 0 {
+		sliced.Timing.TokensEst = profiler.EstimateTokens(ingest.FormatSliceCompact(sliced))
+	}
+
+	if asJSON {
 		if err := writeJSON(stdout, sliced); err != nil {
 			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
 			return 1
@@ -877,17 +1250,245 @@ func runSlice(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "Span: %s | redacted=%v (count=%d) | input=%dB (truncated=%v) | output=%dB (truncated=%v)\n",
-		sliced.SpanID, sliced.Redacted, sliced.RedactedCount,
-		sliced.InputTotalBytes, sliced.InputTruncated,
-		sliced.OutputTotalBytes, sliced.OutputTruncated)
-	if sliced.InputSlice != "" || sliced.InputTotalBytes > 0 {
-		fmt.Fprintf(stdout, "--- INPUT ---\n%s\n", sliced.InputSlice)
-	}
-	if sliced.OutputSlice != "" || sliced.OutputTotalBytes > 0 {
-		fmt.Fprintf(stdout, "--- OUTPUT ---\n%s\n", sliced.OutputSlice)
-	}
+	fmt.Fprintln(stdout, ingest.FormatSliceCompact(sliced))
 	return 0
+}
+
+func runSliceWindow(ctx context.Context, filePath string, conn ingest.Connector, traceID, spanID, toSpanID string, before, after, maxSpans, depth int, opts ingest.SliceOptions, asJSON bool, totalStart time.Time, stdout, stderr io.Writer) int {
+	hasFile := strings.TrimSpace(filePath) != ""
+	hasBackend := conn != nil
+
+	var tr *profiler.Trace
+	var err error
+	if hasFile {
+		tr, err = profiler.LoadFile(filePath)
+	} else {
+		var headers []model.SpanHeader
+		headers, err = conn.FetchHeaders(ctx, traceID)
+		if err == nil {
+			tr, err = profiler.NewTrace(traceID, conn.Name(), headers)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+		return 1
+	}
+
+	winSelStart := time.Now()
+	spanWin, err := profiler.SelectSpanWindow(tr, profiler.WindowOptions{
+		SpanID:   spanID,
+		ToSpanID: toSpanID,
+		Before:   before,
+		After:    after,
+		MaxSpans: maxSpans,
+	})
+	winSelectUs := time.Since(winSelStart).Microseconds()
+	if err != nil {
+		fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+		return 1
+	}
+
+	var payloads map[string]ingest.RawPayload
+	var fetchErrs map[string]error
+	var spansFetched int
+
+	fetchStart := time.Now()
+	if hasBackend {
+		effectiveTrace := firstNonEmpty(traceID, tr.TraceID)
+		refs := make([]model.PayloadRef, 0, len(spanWin.Spans))
+		for _, h := range spanWin.Spans {
+			refs = append(refs, cliPayloadRefForSpan(conn, effectiveTrace, h))
+		}
+		payloads, fetchErrs, _, _ = ingest.FetchPayloadWindow(ctx, conn, nil, refs, 0)
+		spansFetched = len(payloads)
+		traceID = effectiveTrace
+	} else {
+		ids := make([]string, 0, len(spanWin.Spans))
+		for _, h := range spanWin.Spans {
+			ids = append(ids, h.SpanID)
+		}
+		payloads, err = ingest.LoadPayloadsFromFile(filePath, ids)
+		if err != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+			return 1
+		}
+		spansFetched = len(payloads)
+	}
+	fetchMs := time.Since(fetchStart).Milliseconds()
+
+	win := ingest.SliceWindow(spanWin.Spans, payloads, fetchErrs, opts)
+
+	if depth > 0 {
+		exclude := make(map[string]struct{}, len(spanWin.Spans))
+		usedBytes := 0
+		for _, sp := range win.Spans {
+			exclude[sp.SpanID] = struct{}{}
+			usedBytes += cliSliceContentBytes(sp)
+		}
+		remSpans := maxSpans - len(win.Spans)
+		remBytes := opts.MaxTotalBytes - usedBytes
+		if remSpans > 0 && remBytes > 0 {
+			type wrapperCands struct {
+				idx   int
+				cands []profiler.DescendantCandidate
+			}
+			var batches []wrapperCands
+			var allCands []profiler.DescendantCandidate
+			for i := range win.Spans {
+				if win.Spans[i].HasContent() || win.Spans[i].FetchError != "" || remSpans <= 0 {
+					continue
+				}
+				cands := profiler.SelectDescendants(tr, win.Spans[i].SpanID, depth, remSpans, exclude)
+				if len(cands) == 0 {
+					continue
+				}
+				for _, c := range cands {
+					exclude[c.Span.SpanID] = struct{}{}
+				}
+				remSpans -= len(cands)
+				batches = append(batches, wrapperCands{idx: i, cands: cands})
+				allCands = append(allCands, cands...)
+			}
+			if len(allCands) > 0 {
+				descStart := time.Now()
+				descPayloads := cliFetchCandidatePayloads(ctx, filePath, conn, traceID, allCands)
+				fetchMs += time.Since(descStart).Milliseconds()
+				spansFetched += len(descPayloads)
+
+				for _, b := range batches {
+					for _, cand := range b.cands {
+						if remBytes <= 0 {
+							break
+						}
+						rawDesc, ok := descPayloads[cand.Span.SpanID]
+						if !ok {
+							continue
+						}
+						descOpts := opts
+						if descOpts.MaxBytes > remBytes {
+							descOpts.MaxBytes = remBytes
+						}
+						desc := ingest.SlicePayload(rawDesc, descOpts)
+						if !desc.HasContent() {
+							continue
+						}
+						cliApplyHeaderMeta(&desc, cand.Span)
+						desc.Depth = cand.Depth
+						remBytes -= cliSliceContentBytes(desc)
+						win.RedactedCount += desc.RedactedCount
+						if desc.Timing != nil {
+							win.Timing.ExtractUs += desc.Timing.ExtractUs
+							win.Timing.RedactUs += desc.Timing.RedactUs
+							win.Timing.TokensEst += desc.Timing.TokensEst
+						}
+						win.Spans[b.idx].Descendants = append(win.Spans[b.idx].Descendants, desc)
+					}
+				}
+			}
+		}
+	}
+
+	win.AnchorSpanID = spanWin.AnchorSpanID
+	win.ToSpanID = spanWin.ToSpanID
+	win.TotalMatched = spanWin.TotalMatched
+	win.Truncated = win.Truncated || spanWin.Truncated
+	win.NextSpanID = spanWin.NextSpanID
+	win.PrevSpanID = spanWin.PrevSpanID
+	win.Timing.WindowSelectUs = winSelectUs
+	win.Timing.FetchMs = fetchMs
+	win.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+	win.Timing.SpansFetched = spansFetched
+	if win.Timing.TokensEst == 0 {
+		win.Timing.TokensEst = profiler.EstimateTokens(ingest.FormatWindowCompact(win))
+	}
+
+	if asJSON {
+		if err := writeJSON(stdout, win); err != nil {
+			fmt.Fprintf(stderr, "seismo slice: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintln(stdout, ingest.FormatWindowCompact(win))
+	return 0
+}
+
+func cliFetchCandidatePayloads(ctx context.Context, filePath string, conn ingest.Connector, traceID string, cands []profiler.DescendantCandidate) map[string]ingest.RawPayload {
+	if len(cands) == 0 {
+		return nil
+	}
+	if conn != nil {
+		refs := make([]model.PayloadRef, 0, len(cands))
+		for _, c := range cands {
+			refs = append(refs, cliPayloadRefForSpan(conn, traceID, c.Span))
+		}
+		payloads, _, _, _ := ingest.FetchPayloadWindow(ctx, conn, nil, refs, 0)
+		return payloads
+	}
+	if strings.TrimSpace(filePath) != "" {
+		ids := make([]string, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.Span.SpanID)
+		}
+		payloads, err := ingest.LoadPayloadsFromFile(filePath, ids)
+		if err != nil {
+			return nil
+		}
+		return payloads
+	}
+	return nil
+}
+
+func cliFindSpanHeader(tr *profiler.Trace, spanID string) (model.SpanHeader, bool) {
+	if tr == nil || spanID == "" {
+		return model.SpanHeader{}, false
+	}
+	for _, sp := range tr.Spans {
+		if sp.SpanID == spanID {
+			return sp, true
+		}
+	}
+	return model.SpanHeader{}, false
+}
+
+func cliPayloadRefForSpan(conn ingest.Connector, fallbackTraceID string, h model.SpanHeader) model.PayloadRef {
+	ref := h.Payload
+	if ref.Backend == "" && conn != nil {
+		ref.Backend = conn.Name()
+	}
+	if ref.TraceID == "" {
+		ref.TraceID = firstNonEmpty(h.TraceID, fallbackTraceID)
+	}
+	if ref.SpanID == "" {
+		ref.SpanID = h.SpanID
+	}
+	return ref
+}
+
+func cliApplyHeaderMeta(ps *ingest.PayloadSlice, h model.SpanHeader) {
+	if ps.SpanName == "" {
+		ps.SpanName = h.Name
+	}
+	if ps.SpanKind == "" {
+		ps.SpanKind = string(h.Kind)
+	}
+	if ps.Status == "" {
+		ps.Status = string(h.Status)
+	}
+	if ps.ErrorSignature == "" {
+		ps.ErrorSignature = h.ErrorSignature
+	}
+	if ps.DurationMs == 0 {
+		ps.DurationMs = float64(h.Duration().Microseconds()) / 1000.0
+	}
+	if ps.Tokens == 0 {
+		ps.Tokens = h.Tokens.Total()
+	}
+}
+
+func cliSliceContentBytes(s ingest.PayloadSlice) int {
+	return len(s.ThinkingSlice) + len(s.InputSlice) + len(s.OutputSlice) + len(s.ErrorSlice) + len(s.MetadataSlice)
 }
 
 func runSQL(args []string, stdout, stderr io.Writer) int {
@@ -999,6 +1600,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer stop()
 
 	srv := mcp.NewServer(cfg)
+	defer srv.Close()
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "seismo mcp: %v\n", err)
 		return 1
@@ -1351,7 +1953,7 @@ Profiler & Analytical Commands (10 ADR-0004 verbs, support --json):
   graph      Compressed Zoom 1 state-transition graph
   diff       Structural and economic regression diff between two traces
   span       Zoom 2 structural inspection for a single span
-  slice      Zoom 3 bounded, default-redacted payload slice for a single span
+  slice      Zoom 3 bounded, redacted payload slice/window for span(s)
   sql        Read-only analytical SELECT queries over span header metadata
 
 Ingestion, Agent Protocol & UI Commands:
@@ -1361,6 +1963,8 @@ Ingestion, Agent Protocol & UI Commands:
 
 Utility Commands:
   cache      Inspect or clear the local 0600 trace header disk cache (ls|clear)
+  analytics  Manage, inspect, export, or clear local-only CLI/MCP tool analytics
+  report     Inspect, export, or clear sanitized crash & diagnostic reports
   version    Print version and build metadata (supports --json)
   help       Show this help message
 `)

@@ -23,6 +23,8 @@ Trace telemetry presents unique risks compared to traditional APM spans:
 - **Default-on outbound redaction:** Zoom 3 payload slices pass through the outbound secret/PII redactor by default before being emitted to CLI stdout, MCP responses, or UI views. Disabling redaction requires an explicit opt-out flag (`--no-redact`).
 - **Read-only upstream API scopes:** External connectors only issue read-only queries against upstream observability backends and never mutate remote traces or datasets. Upstream credentials are read from environment variables or OS credential stores and are never logged or echoed.
 - **Ephemeral UI backend credentials:** In-app UI backend credentials are RAM-only by default; optional `0600` local persistence is disabled in `--behind-proxy` or non-loopback mode, and secrets are never echoed back to the browser.
+- **Local-only tool analytics:** CLI and MCP tool usage analytics are allowlist-only, stored locally with `0700`/`0600` permissions and symlink rejection, omit trace IDs, paths, payloads, and user/agent identities, make zero automatic network calls, and support opt-out (`DO_NOT_TRACK=1`, `SEISMO_NO_ANALYTICS=1`, `seismo analytics disable`) and deletion (`seismo analytics clear`).
+- **Sanitized error reporting:** Crash reports and diagnostic bundles are redacted via `internal/redact`, stripped of local user home paths and URL credentials/queries, stored locally with `0700`/`0600` permissions, and never transmitted automatically; sharing via GitHub issue URLs or JSON export happens only on explicit user action.
 
 ## Supported Versions
 

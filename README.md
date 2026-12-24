@@ -83,6 +83,7 @@ go install github.com/Medhansh404/seismo/cmd/seismo@develop
 git clone -b develop https://github.com/Medhansh404/seismo.git
 cd seismo
 make build   # produces ./bin/seismo
+make bench   # runs profiler & ingest benchmarks with allocation stats
 ```
 
 ### 2. Try It on the Included Multi-Day Trace Fixture
@@ -110,8 +111,12 @@ seismo ui --backend langfuse --trace <trace-id>
 # Run instant Zoom 0 triage in the terminal
 seismo ingest pull --backend langfuse --trace <trace-id> --triage
 
-# Fetch a bounded, PII-redacted input/output slice for one culprit span
+# Fetch a bounded, PII-redacted compact slice for one culprit span (or use --json)
 seismo slice --backend langfuse --trace <trace-id> --id <span-id>
+
+# Slice a window around an error (3 spans before and after) or between two errors
+seismo slice --backend langfuse --trace <trace-id> --id <err> --around 3
+seismo slice --backend langfuse --trace <trace-id> --id <err1> --to-id <err2>
 ```
 
 *(LangSmith, MLflow, Tempo, and ClickHouse work the same way via `--backend langsmith|mlflow|tempo|clickhouse`.)*
@@ -152,10 +157,10 @@ All 10 analytical commands share 1:1 parity between CLI and `stdio` MCP:
 | `graph` | Compressed state-transition graph showing loops, token share, cost, and error edges |
 | `diff` | Structural and economic regression diff between `base` and `head` traces |
 | `span` | Zoom 2 metadata, self-time, self-tokens, and parent/child links for one span (no payload) |
-| `slice` | Zoom 3 bounded, default-redacted input/output payload slice for one span |
+| `slice` | Zoom 3 bounded, default-redacted compact payload slice for one span, `--around` window, or `--to-id` range (`--json` opt-in) |
 | `sql` | Read-only `SELECT` SQL over the 21-column `spans` metadata table |
 
-Additional operational commands: `seismo ingest <pull|otlp>`, `seismo mcp`, and `seismo ui`.
+Additional operational commands: `seismo ingest <pull|otlp>`, `seismo mcp`, `seismo ui`, `seismo analytics <status|enable|disable|show|export|clear>`, and `seismo report [--last-crash] [--out <file>] [--note <text>] [--json] | clear`.
 
 ---
 
@@ -168,7 +173,7 @@ Instead of dumping raw spans, `seismo` profiles traces across four progressive z
 | **Zoom 0** | **Run MRI** | Wall-time vs. active-time with automatic idle-gap folding, synchronized statistical strips (token burn, context growth, error bursts, p95 latency drift, loop entropy), and auto-extracted anomaly bookmarks (`first_root_error`, `loop_window`, `token_cliff`, `p95_outlier`, `context_bloat`, `cache_miss_spike`). Bounded to `<= 300` tokens with zero raw prompt text. |
 | **Zoom 1** | **Episodes & Compressed State Graph** | Automatic episode segmentation plus a weighted compressed state-transition graph collapsing repeated steps into edges with call counts, token/cost share, error rates, and p95 latency. |
 | **Zoom 2** | **Narrowed Dual-Currency Flamegraph & Context Flow** | Scoped to a single episode or anomaly window; switches cleanly between **Time** and **Tokens/Cost** on the critical path alongside a chronological Context Flow Tree. |
-| **Zoom 3** | **Redacted Payload Slice** | On-demand, line/byte-bounded prompt and tool-output slice for culprit spans, with outbound secret and PII redaction enabled by default. |
+| **Zoom 3** | **Redacted Payload Slice** | On-demand, line-, span-, and byte-bounded compact readable slice around or between culprit spans (`--around`, `--to-id`, `--json` opt-in), with recursive extraction, child-span descent, RAM-only LRU caching, and default-on secret/PII redaction. |
 
 ---
 
@@ -182,6 +187,8 @@ LLM traces routinely contain user prompts, RAG documents, tool outputs, and acci
 - **Default-on outbound redaction:** Zoom 3 payload slices automatically redact API keys, JWTs, Bearer tokens, emails, SSNs, and payment card numbers before returning data to an agent or terminal.
 - **Read-only upstream API keys:** External adapters require only read-only scopes and never mutate upstream traces.
 - **Hardened distroless container:** Includes a minimal distroless [Dockerfile](Dockerfile) for private team VPC deployments.
+- **Local-only tool analytics:** `seismo analytics` records allowlist-only CLI/MCP tool usage locally with zero background network calls, zero trace/user/agent identity, and opt-out/deletion via `DO_NOT_TRACK=1`, `SEISMO_NO_ANALYTICS=1`, `seismo analytics disable`, or `seismo analytics clear`.
+- **Sanitized crash & issue reporting:** `seismo report` builds secret-redacted, path-stripped diagnostic bundles and pre-filled GitHub issue URLs strictly on explicit user action with zero automatic transmission.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting process.
 

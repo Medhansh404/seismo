@@ -66,8 +66,8 @@ func ToolDefinitions() []Tool {
 		},
 		{
 			Name:        "slice",
-			Description: "Bounded, PII-redacted input/output text slice for one span.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"span_id":{"type":"string"},"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"max_bytes":{"type":"integer"},"max_lines":{"type":"integer"},"offset":{"type":"integer"},"no_redact":{"type":"boolean"}},"required":["span_id"]}`),
+			Description: "Readable, redacted payload slice/window for span(s).",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"span_id":{"type":"string"},"to_span":{"type":"string"},"before":{"type":"integer"},"after":{"type":"integer"},"max_spans":{"type":"integer"},"depth":{"type":"integer"},"format":{"type":"string"},"file":{"type":"string"},"backend":{"type":"string"},"trace":{"type":"string"},"url":{"type":"string"},"max_bytes":{"type":"integer"},"max_lines":{"type":"integer"},"offset":{"type":"integer"},"no_redact":{"type":"boolean"}}}`),
 		},
 		{
 			Name:        "sql",
@@ -121,11 +121,18 @@ type spanArgs struct {
 
 type sliceArgs struct {
 	sourceArgs
-	SpanID   string `json:"span_id"`
-	MaxBytes int    `json:"max_bytes"`
-	MaxLines int    `json:"max_lines"`
-	Offset   int    `json:"offset"`
-	NoRedact bool   `json:"no_redact"`
+	SpanID        string `json:"span_id"`
+	ToSpan        string `json:"to_span"`
+	Before        int    `json:"before"`
+	After         int    `json:"after"`
+	MaxSpans      int    `json:"max_spans"`
+	MaxTotalBytes int    `json:"max_total_bytes"`
+	MaxBytes      int    `json:"max_bytes"`
+	MaxLines      int    `json:"max_lines"`
+	Offset        int    `json:"offset"`
+	Depth         *int   `json:"depth"`
+	Format        string `json:"format"`
+	NoRedact      bool   `json:"no_redact"`
 }
 
 type sqlArgs struct {
@@ -136,16 +143,30 @@ type sqlArgs struct {
 
 // Dispatcher executes MCP tool calls with in-memory Header-First trace caching.
 type Dispatcher struct {
-	cfg   ServerConfig
-	mu    sync.RWMutex
-	cache map[string]*profiler.Trace
+	cfg          ServerConfig
+	mu           sync.RWMutex
+	cache        map[string]*profiler.Trace
+	payloadCache *ingest.PayloadCache
+	fileIndex    *ingest.PayloadFileIndex
 }
 
 // NewDispatcher creates a Dispatcher backed by cfg and an empty trace cache.
 func NewDispatcher(cfg ServerConfig) *Dispatcher {
 	return &Dispatcher{
-		cfg:   cfg,
-		cache: make(map[string]*profiler.Trace),
+		cfg:          cfg,
+		cache:        make(map[string]*profiler.Trace),
+		payloadCache: ingest.NewPayloadCache(0, 0),
+		fileIndex:    ingest.NewPayloadFileIndex(),
+	}
+}
+
+// Close drains background payload prefetch goroutines and clears RAM payload cache.
+func (d *Dispatcher) Close() {
+	if d == nil {
+		return
+	}
+	if d.payloadCache != nil {
+		d.payloadCache.Close()
 	}
 }
 
@@ -408,9 +429,10 @@ func (d *Dispatcher) callSlice(ctx context.Context, raw json.RawMessage) CallToo
 	if spanID == "" {
 		return errorResult("span_id is required")
 	}
-	rawPayload, err := d.loadPayload(ctx, args.sourceArgs, spanID)
-	if err != nil {
-		return errorResult(err.Error())
+
+	depth := profiler.DefaultDescentDepth
+	if args.Depth != nil {
+		depth = max(0, *args.Depth)
 	}
 	maxBytes := args.MaxBytes
 	if maxBytes <= 0 {
@@ -420,13 +442,435 @@ func (d *Dispatcher) callSlice(ctx context.Context, raw json.RawMessage) CallToo
 	if maxLines <= 0 {
 		maxLines = defaultSliceMaxLines
 	}
-	sliced := ingest.SlicePayload(rawPayload, ingest.SliceOptions{
-		MaxBytes:    maxBytes,
-		MaxLines:    maxLines,
-		OffsetBytes: args.Offset,
-		NoRedact:    args.NoRedact,
+	maxSpans := args.MaxSpans
+	if maxSpans <= 0 {
+		maxSpans = profiler.DefaultWindowMaxSpans
+	} else if maxSpans > profiler.HardWindowMaxSpans {
+		maxSpans = profiler.HardWindowMaxSpans
+	}
+	maxTotalBytes := args.MaxTotalBytes
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = ingest.SliceDefaultMaxTotalBytes
+	} else if maxTotalBytes > ingest.SliceHardMaxTotalBytes {
+		maxTotalBytes = ingest.SliceHardMaxTotalBytes
+	}
+
+	opts := ingest.SliceOptions{
+		MaxBytes:      maxBytes,
+		MaxLines:      maxLines,
+		OffsetBytes:   args.Offset,
+		MaxTotalBytes: maxTotalBytes,
+		NoRedact:      args.NoRedact,
+	}
+	wantJSON := strings.EqualFold(strings.TrimSpace(args.Format), "json")
+	toSpan := strings.TrimSpace(args.ToSpan)
+
+	if toSpan != "" || args.Before > 0 || args.After > 0 {
+		return d.callSliceWindow(ctx, args, spanID, toSpan, depth, maxSpans, opts, wantJSON)
+	}
+	return d.callSliceSingle(ctx, args, spanID, depth, maxSpans, opts, wantJSON)
+}
+
+func (d *Dispatcher) resolveSliceSources(src sourceArgs) (filePath string, useRemote bool) {
+	filePath = strings.TrimSpace(src.File)
+	hasBackend := strings.TrimSpace(src.Backend) != ""
+	hasTrace := strings.TrimSpace(src.Trace) != ""
+	if filePath == "" && !hasBackend && !hasTrace {
+		if def := strings.TrimSpace(d.cfg.DefaultFile); def != "" {
+			filePath = def
+		}
+	}
+	useRemote = hasBackend || (filePath == "" && (hasTrace || d.cfg.Connector != nil || strings.TrimSpace(d.cfg.DefaultBackend) != ""))
+	return filePath, useRemote
+}
+
+func (d *Dispatcher) callSliceSingle(ctx context.Context, args sliceArgs, spanID string, depth, maxSpans int, opts ingest.SliceOptions, wantJSON bool) CallToolResult {
+	totalStart := time.Now()
+	filePath, useRemote := d.resolveSliceSources(args.sourceArgs)
+
+	var tr *profiler.Trace
+	var header *model.SpanHeader
+	var conn ingest.Connector
+	var traceID string
+	var rawPayload ingest.RawPayload
+	var cacheHits, cacheMisses, spansFetched int
+
+	fetchStart := time.Now()
+	if useRemote {
+		connSrc := args.sourceArgs
+		if filePath != "" {
+			var err error
+			tr, err = d.loadFileCached(filePath)
+			if err != nil {
+				return errorResult(err.Error())
+			}
+			if h, ok := findSpanHeader(tr, spanID); ok {
+				header = &h
+				connSrc.Trace = firstNonEmpty(connSrc.Trace, h.Payload.TraceID, h.TraceID, tr.TraceID)
+			} else {
+				connSrc.Trace = firstNonEmpty(connSrc.Trace, tr.TraceID)
+			}
+		}
+		var err error
+		conn, traceID, _, err = d.resolveConnector(connSrc)
+		if err != nil {
+			return errorResult(err.Error())
+		}
+		ref := model.PayloadRef{Backend: conn.Name(), TraceID: traceID, SpanID: spanID}
+		if header != nil {
+			ref = payloadRefForSpan(conn, traceID, *header)
+		}
+		payloads, fetchErrs, hits, misses := ingest.FetchPayloadWindow(ctx, conn, d.payloadCache, []model.PayloadRef{ref}, 1)
+		cacheHits += hits
+		cacheMisses += misses
+		if ferr := fetchErrs[spanID]; ferr != nil {
+			return errorResult(ferr.Error())
+		}
+		var ok bool
+		rawPayload, ok = payloads[spanID]
+		if !ok {
+			return errorResult(fmt.Sprintf("span %q payload not found", spanID))
+		}
+		spansFetched = len(payloads)
+	} else {
+		if filePath == "" {
+			return errorResult("no trace source configured: provide file or backend+trace")
+		}
+		found, err := d.fileIndex.LoadPayloads(filePath, []string{spanID})
+		if err != nil {
+			return errorResult(err.Error())
+		}
+		var ok bool
+		rawPayload, ok = found[spanID]
+		if !ok {
+			return errorResult(fmt.Sprintf("span %q not found in %q", spanID, filePath))
+		}
+		spansFetched = 1
+	}
+	fetchMs := time.Since(fetchStart).Milliseconds()
+
+	sliced := ingest.SlicePayload(rawPayload, opts)
+	if header != nil {
+		applyHeaderMeta(&sliced, *header)
+	}
+
+	if !sliced.HasContent() && depth > 0 {
+		if tr == nil {
+			var err error
+			tr, err = d.loadTrace(ctx, args.sourceArgs)
+			if err != nil {
+				tr = nil
+			}
+		}
+		if tr != nil {
+			if header == nil {
+				if h, ok := findSpanHeader(tr, spanID); ok {
+					applyHeaderMeta(&sliced, h)
+				}
+			}
+			cands := profiler.SelectDescendants(tr, spanID, depth, maxSpans, nil)
+			if len(cands) > 0 {
+				descFetchStart := time.Now()
+				descPayloads, hits, misses := d.fetchCandidatePayloads(ctx, filePath, useRemote, conn, traceID, cands)
+				fetchMs += time.Since(descFetchStart).Milliseconds()
+				cacheHits += hits
+				cacheMisses += misses
+				spansFetched += len(descPayloads)
+
+				remBytes := opts.MaxTotalBytes
+				for _, cand := range cands {
+					if remBytes <= 0 {
+						break
+					}
+					rawDesc, ok := descPayloads[cand.Span.SpanID]
+					if !ok {
+						continue
+					}
+					descOpts := opts
+					if descOpts.MaxBytes > remBytes {
+						descOpts.MaxBytes = remBytes
+					}
+					desc := ingest.SlicePayload(rawDesc, descOpts)
+					if !desc.HasContent() {
+						continue
+					}
+					applyHeaderMeta(&desc, cand.Span)
+					desc.Depth = cand.Depth
+					remBytes -= sliceContentBytes(desc)
+					if desc.Timing != nil {
+						if sliced.Timing == nil {
+							sliced.Timing = &ingest.SliceTiming{}
+						}
+						sliced.Timing.ExtractUs += desc.Timing.ExtractUs
+						sliced.Timing.RedactUs += desc.Timing.RedactUs
+						sliced.Timing.TokensEst += desc.Timing.TokensEst
+					}
+					sliced.Descendants = append(sliced.Descendants, desc)
+				}
+			}
+		}
+	}
+
+	if sliced.Timing == nil {
+		sliced.Timing = &ingest.SliceTiming{}
+	}
+	sliced.Timing.FetchMs = fetchMs
+	sliced.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+	sliced.Timing.CacheHits = cacheHits
+	sliced.Timing.CacheMisses = cacheMisses
+	sliced.Timing.SpansFetched = spansFetched
+	if sliced.Timing.TokensEst == 0 {
+		sliced.Timing.TokensEst = profiler.EstimateTokens(ingest.FormatSliceCompact(sliced))
+	}
+
+	if wantJSON {
+		return jsonResult(sliced)
+	}
+	return textResult(ingest.FormatSliceCompact(sliced))
+}
+
+func (d *Dispatcher) callSliceWindow(ctx context.Context, args sliceArgs, spanID, toSpan string, depth, maxSpans int, opts ingest.SliceOptions, wantJSON bool) CallToolResult {
+	totalStart := time.Now()
+	filePath, useRemote := d.resolveSliceSources(args.sourceArgs)
+
+	var tr *profiler.Trace
+	var err error
+	if filePath != "" {
+		tr, err = d.loadFileCached(filePath)
+	} else {
+		tr, err = d.loadTrace(ctx, args.sourceArgs)
+	}
+	if err != nil {
+		return errorResult(err.Error())
+	}
+
+	winSelStart := time.Now()
+	spanWin, err := profiler.SelectSpanWindow(tr, profiler.WindowOptions{
+		SpanID:   spanID,
+		ToSpanID: toSpan,
+		Before:   args.Before,
+		After:    args.After,
+		MaxSpans: maxSpans,
 	})
-	return jsonResult(sliced)
+	winSelectUs := time.Since(winSelStart).Microseconds()
+	if err != nil {
+		return errorResult(err.Error())
+	}
+
+	var conn ingest.Connector
+	var traceID string
+	var payloads map[string]ingest.RawPayload
+	var fetchErrs map[string]error
+	var cacheHits, cacheMisses, spansFetched int
+
+	fetchStart := time.Now()
+	if useRemote {
+		connSrc := args.sourceArgs
+		connSrc.Trace = firstNonEmpty(connSrc.Trace, tr.TraceID)
+		conn, traceID, _, err = d.resolveConnector(connSrc)
+		if err != nil {
+			return errorResult(err.Error())
+		}
+		refs := make([]model.PayloadRef, 0, len(spanWin.Spans))
+		for _, h := range spanWin.Spans {
+			refs = append(refs, payloadRefForSpan(conn, traceID, h))
+		}
+		payloads, fetchErrs, cacheHits, cacheMisses = ingest.FetchPayloadWindow(ctx, conn, d.payloadCache, refs, 0)
+		spansFetched = len(payloads)
+	} else {
+		ids := make([]string, 0, len(spanWin.Spans))
+		for _, h := range spanWin.Spans {
+			ids = append(ids, h.SpanID)
+		}
+		payloads, err = d.fileIndex.LoadPayloads(filePath, ids)
+		if err != nil {
+			return errorResult(err.Error())
+		}
+		spansFetched = len(payloads)
+	}
+	fetchMs := time.Since(fetchStart).Milliseconds()
+
+	win := ingest.SliceWindow(spanWin.Spans, payloads, fetchErrs, opts)
+
+	if depth > 0 {
+		exclude := make(map[string]struct{}, len(spanWin.Spans))
+		usedBytes := 0
+		for _, sp := range win.Spans {
+			exclude[sp.SpanID] = struct{}{}
+			usedBytes += sliceContentBytes(sp)
+		}
+		remSpans := maxSpans - len(win.Spans)
+		remBytes := opts.MaxTotalBytes - usedBytes
+		if remSpans > 0 && remBytes > 0 {
+			type wrapperCands struct {
+				idx   int
+				cands []profiler.DescendantCandidate
+			}
+			var batches []wrapperCands
+			var allCands []profiler.DescendantCandidate
+			for i := range win.Spans {
+				if win.Spans[i].HasContent() || win.Spans[i].FetchError != "" || remSpans <= 0 {
+					continue
+				}
+				cands := profiler.SelectDescendants(tr, win.Spans[i].SpanID, depth, remSpans, exclude)
+				if len(cands) == 0 {
+					continue
+				}
+				for _, c := range cands {
+					exclude[c.Span.SpanID] = struct{}{}
+				}
+				remSpans -= len(cands)
+				batches = append(batches, wrapperCands{idx: i, cands: cands})
+				allCands = append(allCands, cands...)
+			}
+			if len(allCands) > 0 {
+				descFetchStart := time.Now()
+				descPayloads, hits, misses := d.fetchCandidatePayloads(ctx, filePath, useRemote, conn, traceID, allCands)
+				fetchMs += time.Since(descFetchStart).Milliseconds()
+				cacheHits += hits
+				cacheMisses += misses
+				spansFetched += len(descPayloads)
+
+				for _, b := range batches {
+					for _, cand := range b.cands {
+						if remBytes <= 0 {
+							break
+						}
+						rawDesc, ok := descPayloads[cand.Span.SpanID]
+						if !ok {
+							continue
+						}
+						descOpts := opts
+						if descOpts.MaxBytes > remBytes {
+							descOpts.MaxBytes = remBytes
+						}
+						desc := ingest.SlicePayload(rawDesc, descOpts)
+						if !desc.HasContent() {
+							continue
+						}
+						applyHeaderMeta(&desc, cand.Span)
+						desc.Depth = cand.Depth
+						remBytes -= sliceContentBytes(desc)
+						win.RedactedCount += desc.RedactedCount
+						if desc.Timing != nil {
+							win.Timing.ExtractUs += desc.Timing.ExtractUs
+							win.Timing.RedactUs += desc.Timing.RedactUs
+							win.Timing.TokensEst += desc.Timing.TokensEst
+						}
+						win.Spans[b.idx].Descendants = append(win.Spans[b.idx].Descendants, desc)
+					}
+				}
+			}
+		}
+	}
+
+	if useRemote && conn != nil {
+		if lookahead := profiler.SelectLookaheadSpans(tr, spanWin, 5); len(lookahead) > 0 {
+			refs := make([]model.PayloadRef, 0, len(lookahead))
+			for _, h := range lookahead {
+				refs = append(refs, payloadRefForSpan(conn, traceID, h))
+			}
+			ingest.PrefetchAsync(conn, d.payloadCache, refs)
+		}
+	}
+
+	win.AnchorSpanID = spanWin.AnchorSpanID
+	win.ToSpanID = spanWin.ToSpanID
+	win.TotalMatched = spanWin.TotalMatched
+	win.Truncated = win.Truncated || spanWin.Truncated
+	win.NextSpanID = spanWin.NextSpanID
+	win.PrevSpanID = spanWin.PrevSpanID
+	win.Timing.WindowSelectUs = winSelectUs
+	win.Timing.FetchMs = fetchMs
+	win.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+	win.Timing.CacheHits = cacheHits
+	win.Timing.CacheMisses = cacheMisses
+	win.Timing.SpansFetched = spansFetched
+	if win.Timing.TokensEst == 0 {
+		win.Timing.TokensEst = profiler.EstimateTokens(ingest.FormatWindowCompact(win))
+	}
+
+	if wantJSON {
+		return jsonResult(win)
+	}
+	return textResult(ingest.FormatWindowCompact(win))
+}
+
+func (d *Dispatcher) fetchCandidatePayloads(ctx context.Context, filePath string, useRemote bool, conn ingest.Connector, traceID string, cands []profiler.DescendantCandidate) (map[string]ingest.RawPayload, int, int) {
+	if len(cands) == 0 {
+		return nil, 0, 0
+	}
+	if useRemote && conn != nil {
+		refs := make([]model.PayloadRef, 0, len(cands))
+		for _, c := range cands {
+			refs = append(refs, payloadRefForSpan(conn, traceID, c.Span))
+		}
+		payloads, _, hits, misses := ingest.FetchPayloadWindow(ctx, conn, d.payloadCache, refs, 0)
+		return payloads, hits, misses
+	}
+	if filePath != "" {
+		ids := make([]string, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.Span.SpanID)
+		}
+		payloads, err := d.fileIndex.LoadPayloads(filePath, ids)
+		if err != nil {
+			return nil, 0, 0
+		}
+		return payloads, 0, 0
+	}
+	return nil, 0, 0
+}
+
+func findSpanHeader(tr *profiler.Trace, spanID string) (model.SpanHeader, bool) {
+	if tr == nil || spanID == "" {
+		return model.SpanHeader{}, false
+	}
+	for _, sp := range tr.Spans {
+		if sp.SpanID == spanID {
+			return sp, true
+		}
+	}
+	return model.SpanHeader{}, false
+}
+
+func payloadRefForSpan(conn ingest.Connector, fallbackTraceID string, h model.SpanHeader) model.PayloadRef {
+	ref := h.Payload
+	if ref.Backend == "" && conn != nil {
+		ref.Backend = conn.Name()
+	}
+	if ref.TraceID == "" {
+		ref.TraceID = firstNonEmpty(h.TraceID, fallbackTraceID)
+	}
+	if ref.SpanID == "" {
+		ref.SpanID = h.SpanID
+	}
+	return ref
+}
+
+func applyHeaderMeta(ps *ingest.PayloadSlice, h model.SpanHeader) {
+	if ps.SpanName == "" {
+		ps.SpanName = h.Name
+	}
+	if ps.SpanKind == "" {
+		ps.SpanKind = string(h.Kind)
+	}
+	if ps.Status == "" {
+		ps.Status = string(h.Status)
+	}
+	if ps.ErrorSignature == "" {
+		ps.ErrorSignature = h.ErrorSignature
+	}
+	if ps.DurationMs == 0 {
+		ps.DurationMs = float64(h.Duration().Microseconds()) / 1000.0
+	}
+	if ps.Tokens == 0 {
+		ps.Tokens = h.Tokens.Total()
+	}
+}
+
+func sliceContentBytes(s ingest.PayloadSlice) int {
+	return len(s.ThinkingSlice) + len(s.InputSlice) + len(s.OutputSlice) + len(s.ErrorSlice) + len(s.MetadataSlice)
 }
 
 func (d *Dispatcher) callSQL(ctx context.Context, raw json.RawMessage) CallToolResult {
@@ -512,26 +956,6 @@ func (d *Dispatcher) loadConnectorCached(ctx context.Context, src sourceArgs) (*
 	return tr, nil
 }
 
-func (d *Dispatcher) loadPayload(ctx context.Context, src sourceArgs, spanID string) (ingest.RawPayload, error) {
-	if file := strings.TrimSpace(src.File); file != "" {
-		return ingest.LoadPayloadFromFile(file, spanID)
-	}
-	if strings.TrimSpace(src.Backend) == "" && strings.TrimSpace(src.Trace) == "" {
-		if file := strings.TrimSpace(d.cfg.DefaultFile); file != "" {
-			return ingest.LoadPayloadFromFile(file, spanID)
-		}
-	}
-	conn, traceID, _, err := d.resolveConnector(src)
-	if err != nil {
-		return ingest.RawPayload{}, err
-	}
-	return conn.FetchPayload(ctx, model.PayloadRef{
-		Backend: conn.Name(),
-		TraceID: traceID,
-		SpanID:  spanID,
-	})
-}
-
 func (d *Dispatcher) resolveConnector(src sourceArgs) (ingest.Connector, string, string, error) {
 	backend := strings.TrimSpace(src.Backend)
 	traceID := firstNonEmpty(src.Trace, d.cfg.DefaultTraceID)
@@ -573,40 +997,49 @@ func (d *Dispatcher) cacheSet(key string, tr *profiler.Trace) {
 }
 
 func buildConnector(backend, baseURL string) (ingest.Connector, error) {
+	var raw ingest.Connector
+	var resolvedURL string
+	var err error
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "langfuse":
-		return ingest.NewLangfuseConnector(ingest.LangfuseConfig{
-			BaseURL:       firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("LANGFUSE_BASE_URL"))
+		raw, err = ingest.NewLangfuseConnector(ingest.LangfuseConfig{
+			BaseURL:       resolvedURL,
 			PublicKey:     os.Getenv("LANGFUSE_PUBLIC_KEY"),
 			SecretKey:     os.Getenv("LANGFUSE_SECRET_KEY"),
 			CheckpointDir: ingest.DefaultCheckpointDir(),
 		})
 	case "langsmith":
-		return ingest.NewLangSmithConnector(ingest.LangSmithConfig{
-			BaseURL: firstNonEmpty(baseURL, os.Getenv("LANGSMITH_ENDPOINT")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("LANGSMITH_ENDPOINT"))
+		raw, err = ingest.NewLangSmithConnector(ingest.LangSmithConfig{
+			BaseURL: resolvedURL,
 			APIKey:  os.Getenv("LANGSMITH_API_KEY"),
 			Project: os.Getenv("LANGSMITH_PROJECT"),
 		})
 	case "mlflow":
-		return ingest.NewMLflowConnector(ingest.MLflowConfig{
-			BaseURL:      firstNonEmpty(baseURL, os.Getenv("MLFLOW_TRACKING_URI")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("MLFLOW_TRACKING_URI"))
+		raw, err = ingest.NewMLflowConnector(ingest.MLflowConfig{
+			BaseURL:      resolvedURL,
 			Token:        os.Getenv("MLFLOW_TRACKING_TOKEN"),
 			ExperimentID: os.Getenv("MLFLOW_EXPERIMENT_ID"),
 		})
 	case "tempo":
-		return ingest.NewTempoConnector(ingest.TempoConfig{
-			BaseURL: firstNonEmpty(baseURL, os.Getenv("TEMPO_URL")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("TEMPO_URL"))
+		raw, err = ingest.NewTempoConnector(ingest.TempoConfig{
+			BaseURL: resolvedURL,
 			Token:   os.Getenv("TEMPO_TOKEN"),
 		})
 	case "clickhouse":
-		return ingest.NewClickHouseConnector(ingest.ClickHouseConfig{
-			BaseURL:  firstNonEmpty(baseURL, os.Getenv("CLICKHOUSE_URL")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("CLICKHOUSE_URL"))
+		raw, err = ingest.NewClickHouseConnector(ingest.ClickHouseConfig{
+			BaseURL:  resolvedURL,
 			User:     os.Getenv("CLICKHOUSE_USER"),
 			Password: os.Getenv("CLICKHOUSE_PASSWORD"),
 		})
 	case "langfuse-ch":
-		return ingest.NewLangfuseCHConnector(ingest.LangfuseCHConfig{
-			BaseURL:   firstNonEmpty(baseURL, os.Getenv("LANGFUSE_CH_URL")),
+		resolvedURL = firstNonEmpty(baseURL, os.Getenv("LANGFUSE_CH_URL"))
+		raw, err = ingest.NewLangfuseCHConnector(ingest.LangfuseCHConfig{
+			BaseURL:   resolvedURL,
 			Database:  os.Getenv("LANGFUSE_CH_DATABASE"),
 			ProjectID: os.Getenv("LANGFUSE_CH_PROJECT_ID"),
 			User:      os.Getenv("LANGFUSE_CH_USER"),
@@ -615,6 +1048,15 @@ func buildConnector(backend, baseURL string) (ingest.Connector, error) {
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", backend)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if cached, cerr := ingest.NewCachedConnector(raw, ingest.DiskCacheConfig{
+		BaseURL: resolvedURL,
+	}); cerr == nil {
+		return cached, nil
+	}
+	return raw, nil
 }
 
 func decodeArgs(raw json.RawMessage, dst any) error {
